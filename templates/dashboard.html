@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b1220">
+  <title>Escape Master · Live Monitor</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1220;
+      --card: #172235;
+      --card2: #1d2b40;
+      --line: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --green: #4ade80;
+      --amber: #fbbf24;
+      --red: #fb7185;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 22px;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    main { max-width: 1440px; margin: auto; }
+    header, .card, .kpi {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 18px 22px;
+      margin-bottom: 16px;
+    }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 20px; letter-spacing: .02em; }
+    h2 { color: var(--cyan); font-size: 14px; margin-bottom: 14px; }
+    .sub, .muted { color: var(--muted); }
+    .live { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+    .dot.ok { background: var(--green); box-shadow: 0 0 12px #4ade8077; }
+    .dot.bad { background: var(--red); }
+    .grid { display: grid; gap: 14px; }
+    .kpis { grid-template-columns: repeat(5, minmax(0, 1fr)); margin-bottom: 14px; }
+    .kpi { padding: 14px 16px; }
+    .kpi span { display: block; color: var(--muted); font-size: 12px; }
+    .kpi strong { display: block; margin-top: 5px; font: 600 18px/1.25 ui-monospace, monospace; }
+    .content { grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); }
+    .card { padding: 16px; min-width: 0; }
+    .stack { display: grid; gap: 14px; }
+    .summary { display: grid; grid-template-columns: auto 1fr; align-items: start; gap: 14px; }
+    .decision {
+      min-width: 104px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      text-align: center;
+      font-weight: 800;
+      font-size: 18px;
+      background: var(--card2);
+    }
+    .decision.play { color: var(--green); }
+    .decision.skip { color: var(--red); }
+    .decision.wait { color: var(--amber); }
+    .details { min-width: 0; }
+    .details p + p { margin-top: 8px; }
+    .flags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+    .flag { border: 1px solid #7f1d1d; color: #fecaca; background: #451a1a; border-radius: 20px; padding: 3px 8px; font-size: 11px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 560px; }
+    th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid #263449; white-space: nowrap; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+    td { font-size: 13px; }
+    .bar { width: 88px; height: 7px; background: #263449; border-radius: 10px; overflow: hidden; }
+    .bar i { display: block; height: 100%; background: var(--cyan); }
+    .risk-low { color: var(--green); }
+    .risk-mid { color: var(--amber); }
+    .risk-high { color: var(--red); }
+    .positive { color: var(--green); }
+    .negative { color: var(--red); }
+    .error { color: var(--red); }
+    footer { padding: 12px 3px; color: var(--muted); font-size: 12px; }
+    @media (max-width: 900px) {
+      body { padding: 12px; }
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .content { grid-template-columns: 1fr; }
+      header { align-items: flex-start; }
+    }
+    @media (max-width: 480px) {
+      header { flex-direction: column; }
+      .summary { grid-template-columns: 1fr; }
+      .decision { text-align: left; width: fit-content; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Escape Master · Live Monitor</h1>
+      <p class="sub">Theo dõi phiên bot, phân tích WS và lịch sử cược</p>
+    </div>
+    <div class="live"><i id="live-dot" class="dot"></i><strong id="live-status">Đang kết nối…</strong></div>
+  </header>
+
+  <section class="grid kpis">
+    <div class="kpi"><span>Số dư</span><strong id="balance">--</strong></div>
+    <div class="kpi"><span>Lãi / lỗ</span><strong id="profit">--</strong></div>
+    <div class="kpi"><span>Ván hiện tại</span><strong id="issue">--</strong></div>
+    <div class="kpi"><span>Countdown</span><strong id="countdown">--</strong></div>
+    <div class="kpi"><span>WS · Data age · Tick</span><strong id="ws-meta">--</strong></div>
+  </section>
+
+  <section class="grid content">
+    <div class="stack">
+      <article class="card">
+        <h2>Phân tích và quyết định live</h2>
+        <div class="summary">
+          <div id="decision" class="decision wait">ĐANG ĐỢI</div>
+          <div class="details">
+            <p><strong id="target">Phòng: --</strong><span class="muted"> · </span><span id="ai">AI: --</span></p>
+            <p id="thesis" class="muted">Đang đợi dữ liệu WebSocket.</p>
+            <p id="round-status" class="muted"></p>
+            <div id="flags" class="flags"></div>
+          </div>
+        </div>
+      </article>
+      <article class="card">
+        <h2>Thống kê trực tiếp theo phòng</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Phòng</th><th>Người</th><th>Đổi người</th><th>Tổng cược</th><th>% tiền</th><th>AI rate</th><th>WS risk</th></tr></thead>
+            <tbody id="rooms"></tbody>
+          </table>
+        </div>
+      </article>
+      <article class="card">
+        <h2>Các nhánh AI</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Nhánh</th><th>Chọn phòng</th><th>W/G</th><th>Win rate</th><th>Trạng thái</th></tr></thead>
+            <tbody id="branches"></tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+
+    <div class="stack">
+      <article class="card">
+        <h2>Cược gần đây</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Giờ</th><th>Ván</th><th>Phòng</th><th>Số tiền</th><th>Kết quả</th></tr></thead>
+            <tbody id="bets"></tbody>
+          </table>
+        </div>
+      </article>
+      <article class="card">
+        <h2>Chỉ số đám đông</h2>
+        <div class="table-wrap">
+          <table>
+            <tbody>
+              <tr><td>HHI tiền cược</td><td id="hhi">--</td></tr>
+              <tr><td>Entropy cược</td><td id="entropy">--</td></tr>
+              <tr><td>Biến động người vào</td><td id="influx">--</td></tr>
+              <tr><td>Chuỗi thắng / thua</td><td id="streak">--</td></tr>
+              <tr><td>Auto-bet</td><td id="autobet">--</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </div>
+  </section>
+  <footer id="updated">Đang tải dữ liệu…</footer>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const esc = (value) => String(value ?? "--").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[char]);
+  const fmt = (value, digits = 2) => Number.isFinite(Number(value))
+    ? Number(value).toFixed(digits) : "--";
+  const percent = (value) => Number.isFinite(Number(value))
+    ? `${(Number(value) * 100).toFixed(1)}%` : "--";
+
+  function update(data) {
+    const ws = data.ws || {};
+    const round = data.round || {};
+    const account = data.account || {};
+    const audit = data.audit || {};
+    const metrics = data.metrics || {};
+    const live = data.bot_alive && ws.connected;
+    $("live-dot").className = `dot ${live ? "ok" : "bad"}`;
+    $("live-status").textContent = !data.bot_alive ? "BOT DỪNG" : live ? "WS ĐANG KẾT NỐI" : "ĐANG CHỜ WS";
+
+    $("balance").textContent = `${fmt(account.current_balance, 4)} ${esc(account.currency)}`;
+    $("profit").textContent = fmt(account.total_profit, 4);
+    $("profit").className = Number(account.total_profit) >= 0 ? "positive" : "negative";
+    $("issue").textContent = round.issue_id ? `#${esc(round.issue_id)}` : "--";
+    $("countdown").textContent = ws.countdown == null ? "--" : `${fmt(ws.countdown, 1)}s`;
+    $("ws-meta").textContent = `${ws.connected ? "OK" : "OFF"} · ${fmt(ws.last_stat_age_s, 1)}s · #${esc(ws.tick_count)}`;
+
+    const decision = audit.decision || "WAIT_SCAN";
+    $("decision").textContent = decision;
+    $("decision").className = `decision ${decision === "PLAY" ? "play" : decision === "SKIP" ? "skip" : "wait"}`;
+    $("target").textContent = `Phòng: ${audit.target_room || "Chưa chọn"} · ${fmt(audit.stake_multiplier, 2)}x`;
+    $("ai").textContent = `AI: ${audit.recommended_ai || "--"}`;
+    $("thesis").textContent = audit.thesis || "Đang đợi dữ liệu WebSocket.";
+    $("round-status").textContent =
+      `${audit.betting_status === "LOCKED" ? "CỬA SỔ CƯỢC ĐÃ ĐÓNG · " : ""}` +
+      `WS risk ${fmt(audit.risk_score, 1)}/95 (${esc(audit.risk_level)}) · ` +
+      `${esc(audit.scan_action || "LIVE")} · ${fmt(round.elapsed, 1)}s`;
+    $("flags").innerHTML = (audit.red_flags || []).map((flag) =>
+      `<span class="flag">${esc(flag)}</span>`).join("");
+
+    $("rooms").innerHTML = (data.rooms || []).map((room) => {
+      const risk = Number(room.risk_score);
+      const riskClass = risk <= 25 ? "risk-low" : risk <= 50 ? "risk-mid" : "risk-high";
+      return `<tr>
+        <td>${esc(room.name)}${room.is_target ? " ★" : ""}</td>
+        <td>${esc(room.players)}</td><td>${esc(room.player_influx)}</td>
+        <td>${fmt(room.bet, 2)}</td><td>${percent(room.bet_share)}</td>
+        <td>${fmt(room.final_rate, 1)}</td><td class="${riskClass}">${fmt(risk, 1)}/95</td>
+      </tr>`;
+    }).join("") || '<tr><td colspan="7" class="muted">Chưa có dữ liệu phòng</td></tr>';
+
+    $("branches").innerHTML = (data.ai_branches || []).map((branch) =>
+      `<tr><td>${esc(branch.label)}</td><td>${esc(branch.choice)}</td>
+      <td>${esc(branch.wins)}/${esc(branch.games)}</td><td>${percent(branch.win_rate)}</td>
+      <td>${esc(branch.status_text)}</td></tr>`).join("");
+
+    $("bets").innerHTML = [...(data.bets || [])].reverse().map((bet) =>
+      `<tr><td>${esc(bet.time)}</td><td>${esc(bet.issue)}</td><td>${esc(bet.room)}</td>
+      <td>${fmt(bet.amount, 4)}</td><td>${esc(bet.result)}</td></tr>`).join("")
+      || '<tr><td colspan="5" class="muted">Chưa có cược trong phiên này</td></tr>';
+
+    $("hhi").textContent = fmt(metrics.hhi_bet, 3);
+    $("entropy").textContent = fmt(metrics.entropy_bet, 3);
+    $("influx").textContent = `${percent(metrics.influx_ratio)} · ${esc(metrics.history_games)} ván`;
+    $("streak").textContent = `${esc(account.win_streak)} / ${esc(account.lose_streak)}`;
+    $("autobet").textContent = account.auto_bet_paused ? "TẠM DỪNG" : "ĐANG CHẠY";
+    $("updated").textContent = `Cập nhật ${new Date().toLocaleTimeString("vi-VN")} · Làm mới mỗi giây`;
+  }
+
+  async function poll() {
+    try {
+      const response = await fetch("/api/state", { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      update(await response.json());
+    } catch (error) {
+      $("live-dot").className = "dot bad";
+      $("live-status").textContent = "MẤT KẾT NỐI DASHBOARD";
+      $("updated").innerHTML = `<span class="error">Không tải được dữ liệu: ${esc(error.message)}</span>`;
+    }
+  }
+  poll();
+  setInterval(poll, 1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,7 @@
+Flask>=3.1,<4
+gunicorn>=23,<24
+numpy>=2,<3
+pytz>=2025
+requests>=2.34,<3
+scikit-learn>=1.8,<2
+websocket-client>=1.9,<2

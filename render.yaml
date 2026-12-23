@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: escape-master-live
+    runtime: python
+    region: singapore
+    plan: starter
+    numInstances: 1
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn web_app:app --workers 1 --threads 4 --bind 0.0.0.0:$PORT --timeout 120
+    healthCheckPath: /healthz
+    maxShutdownDelaySeconds: 120
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: START_BOT
+        value: "true"
+      - key: ESCAPE_USER_ID
+        sync: false
+      - key: ESCAPE_SECRET_KEY
+        sync: false
+      - key: DASHBOARD_USER
+        value: viewer
+      - key: DASHBOARD_PASSWORD
+        sync: false
+      - key: BET_AMOUNT
+        value: "2"
+      - key: ASSET_TYPE
+        value: BUILD
+      - key: AI_TO_FOLLOW
+        value: "1"
+      - key: STOP_LOSS
+        value: "0"
+      - key: CAPITAL_PRESERVATION_THRESHOLD
+        value: "0.2"
+      - key: ESCAPE_DATA_DIR
+        value: /var/data
+    disk:
+      name: escape-master-data
+      mountPath: /var/data
+      sizeGB: 1
