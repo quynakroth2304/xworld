@@ -1455,8 +1455,6 @@ class GameBot(threading.Thread):
                 critical_flags.append("STOP_LOSS_NEAR")
         if self.capital_preservation_threshold < 0 and self.total_profit <= self.capital_preservation_threshold:
             critical_flags.append("CAPITAL_PRESERVATION")
-        if self.lose_streak >= 2:
-            critical_flags.append("LOSE_STREAK")
         if selected_stats and selected_stats.get("games", 0) >= 15 and selected_stats.get("win_rate", 0) < 0.80:
             critical_flags.append("FOLLOWED_AI_LOW_WIN_RATE")
         if total_players == 0 or total_bet == 0:
@@ -1555,7 +1553,6 @@ class GameBot(threading.Thread):
                 "STOP_LOSS_NEAR",
                 "BALANCE_UNKNOWN",
                 "CAPITAL_PRESERVATION",
-                "LOSE_STREAK",
                 "ROOM_STATE_EMPTY",
             }
         ]
@@ -1576,7 +1573,6 @@ class GameBot(threading.Thread):
                 self.capital_preservation_threshold < 0
                 and self.total_profit <= self.capital_preservation_threshold
             )
-            or self.lose_streak >= 2
         )
         report = {
             "issue_id": int(self.issue_id or 0),
@@ -1907,8 +1903,6 @@ class GameBot(threading.Thread):
             hard_blockers.append("WS_DATA_STALE")
         if count_down is None:
             hard_blockers.append("COUNTDOWN_UNKNOWN")
-        if self.lose_streak >= 2:
-            hard_blockers.append("LOSE_STREAK")
         if self.current_balance is None:
             hard_blockers.append("BALANCE_UNKNOWN")
         elif self.current_balance <= 0:
