@@ -18,10 +18,6 @@ services:
         sync: false
       - key: ESCAPE_SECRET_KEY
         sync: false
-      - key: DASHBOARD_USER
-        value: viewer
-      - key: DASHBOARD_PASSWORD
-        sync: false
       - key: BET_AMOUNT
         value: "2"
       - key: ASSET_TYPE

@@ -1,10 +1,9 @@
 import atexit
-import hmac
 import math
 import os
 from typing import Any, Dict
 
-from flask import Flask, Response, current_app, jsonify, render_template, request
+from flask import Flask, current_app, jsonify, render_template
 
 from game import CURRENCY_UNITS, GameBot, ROOM_NAMES
 
@@ -116,13 +115,6 @@ def _public_snapshot(snapshot: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def create_app(*, bot: Any = None, start_bot: bool = True) -> Flask:
-    dashboard_user = os.environ.get("DASHBOARD_USER", "viewer").strip()
-    dashboard_password = os.environ.get("DASHBOARD_PASSWORD", "")
-    if not dashboard_user or len(dashboard_password) < 16:
-        raise RuntimeError(
-            "Set DASHBOARD_USER and a DASHBOARD_PASSWORD of at least 16 characters."
-        )
-
     if bot is None:
         bot = _make_bot()
     if start_bot:
@@ -131,31 +123,6 @@ def create_app(*, bot: Any = None, start_bot: bool = True) -> Flask:
 
     app = Flask(__name__)
     app.config["GAME_BOT"] = bot
-    app.config["DASHBOARD_USER"] = dashboard_user
-    app.config["DASHBOARD_PASSWORD"] = dashboard_password
-
-    @app.before_request
-    def require_dashboard_auth() -> Response | None:
-        if request.endpoint == "health":
-            return None
-        auth = request.authorization
-        username = auth.username if auth else ""
-        password = auth.password if auth else ""
-        valid_user = hmac.compare_digest(
-            (username or "").encode("utf-8"),
-            current_app.config["DASHBOARD_USER"].encode("utf-8"),
-        )
-        valid_password = hmac.compare_digest(
-            (password or "").encode("utf-8"),
-            current_app.config["DASHBOARD_PASSWORD"].encode("utf-8"),
-        )
-        if not (valid_user and valid_password):
-            return Response(
-                "Authentication required",
-                401,
-                {"WWW-Authenticate": 'Basic realm="Escape Master dashboard"'},
-            )
-        return None
 
     @app.get("/healthz")
     def health():
