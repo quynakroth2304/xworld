@@ -30,7 +30,7 @@ def _make_bot() -> GameBot:
     if parsed_user_id <= 0:
         raise RuntimeError("ESCAPE_USER_ID must be positive.")
 
-    bet_amount = _read_float("BET_AMOUNT", "2", minimum=0.0001)
+    bet_amount = _read_float("BET_AMOUNT", "20", minimum=0.0001)
     asset_type = os.environ.get("ASSET_TYPE", "BUILD").strip().upper()
     if asset_type not in CURRENCY_UNITS:
         raise RuntimeError("ASSET_TYPE must be BUILD, USDT, or XWORLD.")

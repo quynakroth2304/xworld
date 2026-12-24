@@ -19,7 +19,7 @@ services:
       - key: ESCAPE_SECRET_KEY
         sync: false
       - key: BET_AMOUNT
-        value: "2"
+        value: "20"
       - key: ASSET_TYPE
         value: BUILD
       - key: AI_TO_FOLLOW
