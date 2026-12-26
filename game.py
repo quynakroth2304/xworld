@@ -25,9 +25,13 @@ SECRET_KEY = os.environ.get("ESCAPE_SECRET_KEY", "")
 # Tùy chọn mặc định khi chạy bot (để None nếu muốn chọn/nhập tay lúc khởi động):
 BET_AMOUNT = 20    # Ví dụ: 0.1
 ASSET_TYPE =  "BUILD" # "BUILD" | "USDT" | "XWORLD"
-AI_TO_FOLLOW = 1       # "1" (ai1 lạnh) | "2" (ai2 nóng) | "3" (ai3 ổn định) | "5" (adv)
+AI_TO_FOLLOW = "arbiter"
 AI_SKIP_AUTO_MODE = True  # If legacy AIs skip, use live WS psychology fallback at up to 0.5x.
 AI_SKIP_FALLBACK_COUNTDOWN_S = 13.5
+OBSERVE_FIRST_SECONDS = 30.0
+MIN_DECISION_WINDOW_S = 14.0
+LOCK_BUFFER_COUNTDOWN_S = 10.8
+MIN_SAMPLE_PLAYERS = 10
 FINAL_LATE_SHOCK_WINDOW_S = 18.0
 STOP_LOSS = 0.0         # Dừng bot nếu số dư <= STOP_LOSS (0.0 = tắt)
 CAPITAL_PRESERVATION_THRESHOLD = -10.0 # Ngưỡng lỗ: nếu != 0 chuẩn hóa thành -abs(value); 0.0 = tắt
@@ -155,7 +159,7 @@ class PatternDetector:
         volatility = np.std(list(room_counts.values()))
         return 1 / (volatility + 1)
 
-class AdvancedAISystem:
+class LegacyHistoryFeatureModel:
     def __init__(self):
         self.models = {}
         self.scaler = None
@@ -166,29 +170,10 @@ class AdvancedAISystem:
         self.win_history = {room: deque(maxlen=50) for room in ROOM_NAMES.values()}
 
     def _ensure_ml_backend(self) -> bool:
-        """Lazy-load scikit-learn models only when training starts to avoid slow startup."""
-        if self._ml_available:
-            return True
-        if self._ml_load_attempted:
-            return False
+        """Legacy ML disabled; this class is not used by the live decision path."""
         self._ml_load_attempted = True
-        try:
-            from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
-            from sklearn.linear_model import LogisticRegression
-            from sklearn.preprocessing import StandardScaler
-
-            self.models = {
-                'random_forest': RandomForestClassifier(n_estimators=100, random_state=42),
-                'gradient_boost': GradientBoostingClassifier(n_estimators=100, random_state=42),
-                'logistic': LogisticRegression(random_state=42, max_iter=1000)
-            }
-            self.scaler = StandardScaler()
-            self._ml_available = True
-            return True
-        except Exception as e:
-            logger.warning(f"Unable to load scikit-learn models, using fallback prediction: {e}")
-            self._ml_available = False
-            return False
+        self._ml_available = False
+        return False
 
     def extract_features(self, room_state_data, rates_10, rates_100, trends, killer_history, current_time):
         features = []
@@ -506,13 +491,16 @@ class HouseBiasTracker:
             self.stats[key]["sum_var"] += expected * (1.0 - expected)
 
     def _expected_for(self, key, metrics, top_bet, top_players):
-        if key in ("top1_bet", "last_killed", "self_room"):
+        if key == "top1_bet":
             return self.BASE_RATE
         if key == "top2_bet":
             return 0.250
-        if key in ("whale", "fomo", "thin", "late_snipe"):
-            flag = {"whale": "is_whale", "fomo": "is_fomo", "thin": "is_thin",
-                    "late_snipe": "is_late_snipe"}[key]
+        if key in ("whale", "fomo", "thin", "late_snipe", "last_killed", "self_room"):
+            flag = {
+                "whale": "is_whale", "fomo": "is_fomo", "thin": "is_thin",
+                "late_snipe": "is_late_snipe", "last_killed": "is_last_killed",
+                "self_room": "is_self_room",
+            }[key]
             return sum(1 for rid in ROOM_ORDER if metrics.get(rid, {}).get(flag)) / 8.0
         if key == "top1_players":
             return self.BASE_RATE
@@ -520,7 +508,15 @@ class HouseBiasTracker:
 
     def audit(self) -> Dict[str, Any]:
         vectors = {}
-        weights = {key: 1.0 for key in ("liability", "whale", "crowd", "trap_thin", "late_flow")}
+        base_weights = {
+            key: 1.0 for key in ("liability", "whale", "crowd", "trap_thin", "late_flow")
+        }
+        vector_targets = {
+            "top1_bet": "liability", "top2_bet": "liability",
+            "whale": "whale", "top1_players": "crowd", "fomo": "crowd",
+            "last_killed": "crowd", "thin": "trap_thin",
+            "late_snipe": "late_flow", "self_room": "liability",
+        }
         for key in self.VECTOR_KEYS:
             s = self.stats[key]
             n = s["trials"]
@@ -547,30 +543,15 @@ class HouseBiasTracker:
             }
             if n >= 25:
                 if z >= 1.65 and lift >= 1.25:
-                    target = {
-                        "top1_bet": "liability", "top2_bet": "liability",
-                        "whale": "whale", "top1_players": "crowd",
-                        "fomo": "crowd", "last_killed": "crowd",
-                        "thin": "trap_thin", "late_snipe": "late_flow",
-                        "self_room": "liability",
-                    }.get(key)
+                    target = vector_targets.get(key)
                     if target:
-                        weights[target] = min(2.2, weights[target] * 1.12)
-                elif z <= -1.2:
-                    target = {
-                        "top1_bet": "liability", "top2_bet": "liability",
-                        "whale": "whale", "top1_players": "crowd",
-                        "fomo": "crowd", "last_killed": "crowd",
-                        "thin": "trap_thin", "late_snipe": "late_flow",
-                        "self_room": "liability",
-                    }.get(key)
-                    if target:
-                        weights[target] = max(0.4, weights[target] * 0.88)
+                        base_weights[target] = max(base_weights[target], 1.0 + min(1.2, (z * lift) / 10.0))
 
-        total = sum(weights.values())
-        weights = {key: value / total for key, value in weights.items()}
+        total = sum(base_weights.values())
+        weights = {key: value / total for key, value in base_weights.items()}
         max_z = max((abs(v["z_stat"]) for v in vectors.values()), default=0.0)
-        if max_z < 1.65:
+        sample_size = max((v["trials"] for v in vectors.values()), default=0)
+        if sample_size < 25 or max_z < 1.65:
             hypothesis = "LIKELY_RANDOM_UNIFORM"
         elif vectors["top1_bet"]["z_stat"] >= 1.65:
             hypothesis = "SUSPECTED_POOL_HUNTING"
@@ -582,7 +563,6 @@ class HouseBiasTracker:
             hypothesis = "SUSPECTED_SELF_TARGETING"
         else:
             hypothesis = "MIXED_ADVERSARIAL"
-        sample_size = max((v["trials"] for v in vectors.values()), default=0)
         edge_confidence = (
             min(1.0, max_z / 3.0) if hypothesis != "LIKELY_RANDOM_UNIFORM"
             else 0.15
@@ -610,29 +590,32 @@ class CrowdAndHouseIntelligenceEngine:
         player_share = float(metric.get("player_share", 0.0) or 0.0)
         bet_share = float(metric.get("bet_share", 0.0) or 0.0)
         divergence = float(metric.get("divergence", 0.0) or 0.0)
-        z = float(metric.get("whale_zscore", 0.0) or 0.0)
+        z = float(metric.get("whale_zscore_robust", metric.get("whale_zscore", 0.0)) or 0.0)
         projected_room_bet = bet + base_bet * stake_mult
         projected_room_share = (base_bet * stake_mult) / max(1e-9, projected_room_bet)
         projected_avg_ratio = (base_bet * stake_mult) / max(1e-9, avg_bet)
 
         tags = []
-        if (
-            int(metric.get("players", 0) or 0) == 0
-            or float(metric.get("bet", 0.0) or 0.0) <= 0
-            or (
-                bet_share < 0.02
-                and getattr(self, "ws_total_players", 0) >= 12
-            )
-        ):
-            tags.append("EMPTY_OR_DUST_ROOM")
+        total_players = max(0, int(self.bot.ws_total_players))
         if players == 0 or bet <= 0:
             tags.append("EMPTY_OR_DUST_ROOM")
-        elif bet_share < 0.02 and max(1, int(self.bot.ws_total_players)) >= 12:
+        elif bet_share < 0.02 and total_players >= 12:
             tags.append("EMPTY_OR_DUST_ROOM")
         if divergence >= 0.08 and z >= 1.8:
             tags.append("WHALE")
         if player_share >= 0.20:
             tags.append("FOMO")
+        if rid == self.bot.last_killed_room and (player_share >= 0.20 or bet_share >= 0.20):
+            tags.append("POST_KILL")
+        if int(metric.get("rounds_since_kill", 0) or 0) >= 18 and (
+            player_share >= 0.20 or bet_share >= 0.20
+        ):
+            tags.append("OVERDUE_MAGNET")
+        bet_influx = float(metric.get("bet_influx", 0.0) or 0.0)
+        if bet_influx <= -max(1.0, bet * 0.15):
+            tags.append("BAIT_SWITCH")
+        if bet_influx >= max(1.0, bet * 0.15):
+            tags.append("LATE_SNIPE")
         if players == 0 or bet <= 0 or projected_room_share >= 0.40:
             tags.append("SELF_SOLO_TARGET")
         elif projected_room_share >= 0.20 or (projected_avg_ratio >= 3.0 and players <= 4):
@@ -640,20 +623,24 @@ class CrowdAndHouseIntelligenceEngine:
         if projected_room_share >= 0.15:
             tags.append("HIGH_SELF_FOOTPRINT")
 
-        recent = sum(
-            1 for rec in reversed(list(self.bot.bet_history))
-            if int(rec.get("room", -1)) == rid
-            and abs(self.bot.round_index - int(rec.get("issue", self.bot.issue_id or 0))) <= 6
-        ) if hasattr(self.bot, "bet_history") else 0
+        with self.bot._state_lock:
+            recent = sum(
+                1 for rec in list(self.bot.bet_history)[-6:]
+                if int(rec.get("room", -1)) == rid
+            ) if hasattr(self.bot, "bet_history") else 0
         if recent >= 2:
             tags.append("REPEAT_ROOM")
 
-        flow_risk = min(35.0, abs(float(metric.get("bet_influx", 0.0) or 0.0)) / max(1.0, bet) * 35.0)
+        flow_risk = min(35.0, abs(bet_influx) / max(1.0, bet) * 35.0)
         psych_risk = 0.0
         if "FOMO" in tags:
             psych_risk += 18.0
         if "WHALE" in tags:
             psych_risk += 20.0
+        if "POST_KILL" in tags or "OVERDUE_MAGNET" in tags:
+            psych_risk += 12.0
+        if "BAIT_SWITCH" in tags or "LATE_SNIPE" in tags:
+            psych_risk += 15.0
         self_risk = 0.0
         if "SELF_SOLO_TARGET" in tags:
             self_risk += 40.0
@@ -672,11 +659,359 @@ class CrowdAndHouseIntelligenceEngine:
             "self_footprint_score": round(self_risk, 1),
             "composite_risk_score": round(composite, 1),
             "projected_room_share": round(projected_room_share, 4),
+            "bet_share_jump": float(metric.get("bet_share_jump", 0.0) or 0.0),
+            "late_money_ratio": float(metric.get("late_money_ratio", 0.0) or 0.0),
             "projected_avg_ratio": round(projected_avg_ratio, 4),
             "recent_self_bets": recent,
             "bet_pullback": bool(float(metric.get("bet_influx", 0.0) or 0.0) < 0),
             "tags": tags,
         }
+
+
+class HousePsychologyAI:
+    def __init__(self, bot):
+        self.bot = bot
+
+    def analyze(self, bias_audit):
+        session_elapsed_min = max(
+            0.0, (time.time() - self.bot.session_start_ts) / 60.0
+        )
+        with self.bot._state_lock:
+            per_room = {
+                rid: dict(metric)
+                for rid, metric in self.bot._last_room_metrics.get("per_room", {}).items()
+            }
+        weights = bias_audit.get("weights", {})
+        room_risk = {}
+        for rid in ROOM_ORDER:
+            m = per_room.get(rid, {})
+            tags = set(m.get("tags", []))
+            v_liability = min(100.0, float(m.get("bet_share", 0.0)) * 250.0)
+            v_whale = 100.0 if "WHALE" in tags else 0.0
+            v_crowd = min(100.0, float(m.get("player_share", 0.0)) * 250.0 +
+                          (25.0 if tags.intersection({"FOMO", "OVERDUE_MAGNET"}) else 0))
+            v_thin = 100.0 if tags.intersection({"EMPTY_OR_DUST_ROOM", "SELF_SOLO_TARGET"}) else 0.0
+            v_late = 100.0 if tags.intersection({"BAIT_SWITCH", "LATE_SNIPE"}) else 0.0
+            score = (weights.get("liability", .2) * v_liability
+                     + weights.get("whale", .2) * v_whale
+                     + weights.get("crowd", .2) * v_crowd
+                     + weights.get("trap_thin", .2) * v_thin
+                     + weights.get("late_flow", .2) * v_late)
+            room_risk[rid] = round(min(95.0, score), 1)
+            m["adversarial_vectors"] = {
+                "v_liability": round(v_liability, 1), "v_whale": round(v_whale, 1),
+                "v_crowd": round(v_crowd, 1), "v_trap_thin": round(v_thin, 1),
+                "v_late_flow": round(v_late, 1)
+            }
+        threat = max(room_risk.values(), default=0.0)
+        hypothesis = bias_audit.get("regime_hypothesis", "LIKELY_RANDOM_UNIFORM")
+        shady = hypothesis != "LIKELY_RANDOM_UNIFORM" and bias_audit.get("sample_size", 0) >= 25
+        verdict = ("SHADY_ANOMALY_SKIP" if shady else
+                   "HOUSE_TRAP_SKIP" if threat >= 65 else
+                   "CAUTION" if threat >= 40 else
+                   "SAFE_TO_ENGAGE" if bias_audit.get("edge_confidence", 0) > .20 else "OBSERVE")
+        avoid = [rid for rid, value in room_risk.items() if value >= 55]
+        preferred = [rid for rid, value in sorted(room_risk.items(), key=lambda item: item[1])
+                     if rid not in avoid and "EMPTY_OR_DUST_ROOM" not in per_room.get(rid, {}).get("tags", [])][:3]
+        return {
+            "verdict": verdict, "house_room_risk": room_risk,
+            "house_round_threat_score": round(min(95.0, threat), 1),
+            "preferred_safe_rooms": preferred, "avoid_rooms": avoid,
+            "max_allowed_mult": .25 if shady else .50,
+            "expected_drag_audit": {
+                "implied_house_edge_estimate": "Không có dữ liệu payout đủ; giả định có phí/biên trò chơi.",
+                "exposure_time_penalty": min(30.0, self.bot.total_rounds_played * .5
+                    + session_elapsed_min * .25)
+            },
+            "retention_trap_signals": [
+                tag for tag, active in (
+                    ("SWEET_BAIT_DETECTED", self.bot.win_streak >= 3),
+                    ("HYPER_SPEED_PRESSURE", len(self.bot.bet_history) >= 5 and
+                     session_elapsed_min < 1),
+                    ("SELF_TARGET_ALERT", any(
+                        "SELF_SOLO_TARGET" in metric.get("tags", [])
+                        for metric in per_room.values()
+                    )),
+                ) if active
+            ],
+            "shady_house_risk": shady,
+            "house_bias_audit": bias_audit,
+            "house_thesis": ("Bằng chứng Bayes bất thường; ưu tiên né." if shady
+                             else "Không kết luận thao túng nếu chưa đủ bằng chứng; xếp hạng theo rủi ro live.")
+        }
+
+
+class GamblerPsychologyAI:
+    def __init__(self, bot):
+        self.bot = bot
+
+    def analyze(self):
+        with self.bot._state_lock:
+            metrics = {
+                rid: dict(metric)
+                for rid, metric in self.bot._last_room_metrics.get("per_room", {}).items()
+            }
+        room_risk = {}
+        for rid in ROOM_ORDER:
+            m = metrics.get(rid, {})
+            tags = set(m.get("tags", []))
+            score = 0.0
+            if "OVERDUE_MAGNET" in tags:
+                score += 30
+            if "FOMO" in tags:
+                score += 20
+            if "POST_KILL" in tags:
+                score += 20
+            if m.get("divergence", 0) <= -.05 and m.get("player_influx", 0) > 0:
+                score += 15
+            if "BAIT_SWITCH" in tags or "LATE_SNIPE" in tags:
+                score += 15
+            room_risk[rid] = min(95.0, score)
+        crowd_tilt = max(room_risk.values(), default=0.0)
+        starting = self.bot.starting_balance or 0.0
+        balance = self.bot.current_balance if self.bot.current_balance is not None else starting
+        drawdown = max(0.0, ((self.bot.peak_balance or balance) - balance) /
+                       max(1e-9, self.bot.peak_balance or balance) * 100.0)
+        elapsed = max(0.0, (time.time() - getattr(self.bot, "session_start_ts", time.time())) / 60.0)
+        if ((self.bot.max_rounds > 0 and self.bot.total_rounds_played >= self.bot.max_rounds)
+                or (self.bot.max_session_minutes > 0 and elapsed >= self.bot.max_session_minutes)
+                or (self.bot.take_profit > 0 and self.bot.total_profit >= self.bot.take_profit)
+                or (self.bot.capital_preservation_threshold < 0 and
+                    self.bot.total_profit <= self.bot.capital_preservation_threshold)
+                or (self.bot.stop_loss > 0 and balance <= self.bot.stop_loss)):
+            stage = "STAGE_4_EXHAUSTION_STOP"
+        elif drawdown >= 18.0 or self.bot.max_lose_streak >= 4:
+            stage = "STAGE_3_DESPERATION"
+        elif self.bot.lose_streak >= 2 or drawdown >= 5.0:
+            stage = "STAGE_2_LOSS_CHASING"
+        elif self.bot.win_streak >= 3 or (starting > 0 and self.bot.total_profit / starting > .15):
+            stage = "STAGE_1_EUPHORIA_WIN"
+        else:
+            stage = "STAGE_0_DISCIPLINED"
+        history = list(self.bot.bet_history)
+        wins = [float(r.get("delta", 0)) for r in history
+                if r.get("placed") and isinstance(r.get("delta"), (int, float)) and r["delta"] > 0]
+        losses = [abs(float(r["delta"])) for r in history
+                  if r.get("placed") and isinstance(r.get("delta"), (int, float)) and r["delta"] < 0]
+        state = {
+            "slippage_stage": stage, "largest_win": max(wins, default=0.0),
+            "total_wins_amount": sum(wins), "total_losses_amount": sum(losses),
+            "total_turnover": sum(float(r.get("amount", 0)) for r in history if r.get("placed")),
+            "net_profit_pct": (self.bot.total_profit / starting * 100) if starting else 0.0,
+            "drawdown_pct": drawdown,
+            "near_miss_count": getattr(self.bot, "near_miss_count", 0),
+            "house_money_risk": stage == "STAGE_1_EUPHORIA_WIN",
+            "cooldown_rounds_remaining": self.bot.cooldown_rounds_remaining,
+            "session_elapsed_min": elapsed, "rounds_played": self.bot.total_rounds_played
+        }
+        verdict = ("SESSION_STOP" if stage == "STAGE_4_EXHAUSTION_STOP" else
+                   "TILT_TRAP_SKIP" if stage == "STAGE_3_DESPERATION" or crowd_tilt >= 75 else
+                   "SELF_COOLDOWN" if stage == "STAGE_2_LOSS_CHASING" else
+                   "FOMO_CAUTION" if crowd_tilt >= 45 or stage == "STAGE_1_EUPHORIA_WIN" else
+                   "CALM_CROWD")
+        return {"verdict": verdict, "gambler_room_risk": room_risk,
+                "crowd_tilt_score": round(crowd_tilt, 1),
+                "self_gambler_state": state,
+                "gambler_thesis": stage.replace("_", " ")}
+
+
+class SkipPsychologyAI:
+    def __init__(self, bot):
+        self.bot = bot
+
+    def analyze(self, house, gambler, phase):
+        rows = []
+        with self.bot._state_lock:
+            if self.bot.ws_tick_count > self.bot._skip_last_ws_tick_count:
+                self.bot._skip_scan_count += 1
+                self.bot._skip_last_ws_tick_count = self.bot.ws_tick_count
+            metrics = {
+                rid: dict(metric)
+                for rid, metric in self.bot._last_room_metrics.get("per_room", {}).items()
+            }
+        for rid in ROOM_ORDER:
+            m = metrics.get(rid, {})
+            tags = set(m.get("tags", []))
+            score = min(95.0,
+                .45 * house["house_room_risk"].get(rid, 0)
+                + .25 * gambler["gambler_room_risk"].get(rid, 0)
+                + .20 * m.get("self_footprint_score", 0)
+                + .10 * m.get("flow_risk_score", 0))
+            if tags.intersection({"EMPTY_OR_DUST_ROOM", "SELF_SOLO_TARGET"}):
+                score = max(50.0, score)
+            scan = self.bot._ai_skip_scan_states.setdefault(rid, {})
+            ema = .72 * scan.get("ema_risk_score", score) + .28 * score
+            good = score <= 45 and not tags.intersection({
+                "EMPTY_OR_DUST_ROOM", "SELF_SOLO_TARGET", "SELF_WHALE_RISK",
+                "WHALE", "FOMO", "POST_KILL", "BAIT_SWITCH", "LATE_SNIPE"})
+            scan.update({"ema_risk_score": ema, "risk_delta_prev": score - scan.get("prev_risk", score),
+                         "risk_slope": score - scan.get("baseline_risk", score),
+                         "prev_risk": score,
+                         "good_streak": scan.get("good_streak", 0) + 1 if good else 0,
+                         "baseline_risk": scan.get("baseline_risk", score)})
+            heating = scan["risk_delta_prev"] > 0 and scan["risk_slope"] > 0
+            if heating:
+                tags.add("HEATING")
+                good = False
+                scan["good_streak"] = 0
+            elif scan["risk_delta_prev"] < 0 or scan["risk_slope"] < 0:
+                tags.add("COOLING")
+            rows.append({"room_id": rid, "effective_risk": round(.65 * score + .35 * ema, 1),
+                         "composite_risk_score": round(score, 1),
+                         "house_risk_score": m.get("house_risk_score", 0.0),
+                         "psych_risk_score": m.get("psych_risk_score", 0.0),
+                         "flow_risk_score": m.get("flow_risk_score", 0.0),
+                         "self_footprint_score": m.get("self_footprint_score", 0.0),
+                         "ema_risk_score": round(ema, 1), "good": good,
+                         "good_streak": scan["good_streak"], "tags": sorted(tags),
+                         "risk_delta_prev": scan["risk_delta_prev"],
+                         "risk_slope": scan["risk_slope"],
+                         "bet_share_jump": m.get("bet_share_jump", 0.0),
+                         "late_money_ratio": m.get("late_money_ratio", 0.0),
+                         "bet_pullback": m.get("bet_pullback", False),
+                         "projected_room_share": m.get("projected_room_share", 0.0),
+                         "bet_share": m.get("bet_share", 0.0),
+                         "divergence": m.get("divergence", 0.0),
+                         "recent_self_bets": m.get("recent_self_bets", 0),
+                         "is_empty_or_dust": "EMPTY_OR_DUST_ROOM" in tags,
+                         "is_self_solo_target": "SELF_SOLO_TARGET" in tags,
+                         "is_self_whale_risk": "SELF_WHALE_RISK" in tags,
+                         "is_whale": "WHALE" in tags,
+                         "is_fomo": "FOMO" in tags,
+                         "is_post_kill": "POST_KILL" in tags,
+                         "is_late_snipe": "LATE_SNIPE" in tags,
+                         "is_bait_switch": "BAIT_SWITCH" in tags,
+                         "is_overdue_magnet": "OVERDUE_MAGNET" in tags,
+                         "is_repeat_room": "REPEAT_ROOM" in tags})
+        rows.sort(key=lambda m: (
+            bool(set(m["tags"]).intersection({"EMPTY_OR_DUST_ROOM", "SELF_SOLO_TARGET"})),
+            m["effective_risk"],
+            bool(set(m["tags"]).intersection({"WHALE", "FOMO", "POST_KILL", "BAIT_SWITCH", "LATE_SNIPE"})),
+            "HEATING" in m["tags"],
+            m["projected_room_share"], abs(m["divergence"]),
+            abs(m["bet_share"] - .115), m["recent_self_bets"],
+            (m["room_id"] - int(self.bot.issue_id or 0) % 8 - 1) % 8))
+        best = rows[0] if rows else None
+        if phase == "OPENING_OBSERVE_30S":
+            action, decision = "OBSERVE_30S", "WAIT_OBSERVE"
+        elif house["verdict"] == "SHADY_ANOMALY_SKIP":
+            action, decision = "HARD_SKIP", "SKIP"
+        elif house["verdict"] == "HOUSE_TRAP_SKIP" and (
+            (best and best["effective_risk"] > 55)
+            or all(set(row["tags"]).intersection(
+                {"EMPTY_OR_DUST_ROOM", "SELF_SOLO_TARGET", "LATE_MANIPULATION"}
+            ) for row in rows)
+        ):
+            action, decision = "HARD_SKIP", "SKIP"
+        elif best and best["good"] and best["good_streak"] >= 2:
+            action, decision = "LOCK_GOOD_ROOM", "PLAY"
+        else:
+            action, decision = "SCAN_CONTINUE", "WAIT_SCAN"
+        median_risk = rows[len(rows) // 2]["effective_risk"] if rows else 0.0
+        safety_edge = median_risk - best["effective_risk"] if best else 0.0
+        return {"scan_action": action, "verdict": action,
+                "decision": decision, "room_ranking": rows,
+                "scan_count": self.bot._skip_scan_count,
+                "safety_edge_vs_median": round(safety_edge, 2),
+                "tracking_best_room_id": best["room_id"] if best else None,
+                "skip_house_note": house["house_thesis"]}
+
+
+class ArbiterDecisionAI:
+    def __init__(self, bot):
+        self.bot = bot
+
+    def decide(self, phase, elapsed, observe_s, house, gambler, skip, live_cd):
+        breakdown = []
+        best = skip.get("room_ranking", [None])[0]
+        stage = gambler["self_gambler_state"]["slippage_stage"]
+        def result(decision, gate, mult=0.0, room=None, readiness=0.0):
+            return {"decision": decision, "gate": gate, "stake_multiplier": mult,
+                    "override_room_id": room if decision == "PLAY" else None,
+                    "entry_readiness_score": round(readiness, 1),
+                    "decision_breakdown": list(breakdown)}
+        if self.bot.auto_bet_paused or not self.bot.ws_connected:
+            breakdown.append("Cổng 1: hệ thống tạm dừng hoặc WS chưa kết nối.")
+            return result("SKIP", "SYSTEM_STOP")
+        age = time.time() - self.bot.ws_last_stat_ts if self.bot.ws_last_stat_ts else 999
+        if age > WS_STATS_STALE_AFTER_S or live_cd is None:
+            breakdown.append("Cổng 1: dữ liệu WS cũ hoặc countdown chưa rõ.")
+            return result("SKIP", "SYSTEM_STOP")
+        if self.bot.current_balance is None or self.bot.current_balance <= 0 or live_cd <= LOCK_BUFFER_COUNTDOWN_S:
+            breakdown.append("Cổng 1: số dư/countdown không an toàn.")
+            return result("SKIP", "LOCKED_ANALYSIS_ONLY")
+        if self.bot.stop_loss > 0 and self.bot.current_balance <= self.bot.stop_loss * 1.05:
+            breakdown.append("Cổng 1: STOP_LOSS_NEAR.")
+            return result("SKIP", "STOP_LOSS_NEAR")
+        if self.bot.capital_preservation_threshold < 0 and (
+            self.bot.total_profit <= self.bot.capital_preservation_threshold
+        ):
+            breakdown.append("Cổng 1: ngưỡng bảo toàn vốn đã chạm.")
+            return result("SKIP", "CAPITAL_PRESERVATION")
+        if self.bot.ws_total_players <= 0 or self.bot.ws_total_bet <= 0:
+            breakdown.append("Cổng 1: ROOM_STATE_EMPTY.")
+            return result("SKIP", "ROOM_STATE_EMPTY")
+        if stage == "STAGE_4_EXHAUSTION_STOP":
+            breakdown.append("Cổng 2: đã chạm giới hạn phiên.")
+            return result("SESSION_STOP", "SESSION_STOP")
+        if stage == "STAGE_3_DESPERATION":
+            self.bot.auto_bet_paused = True
+            breakdown.append("Cổng 2: STAGE 3, dừng auto-bet.")
+            return result("SKIP", "HARD_SKIP")
+        if stage == "STAGE_2_LOSS_CHASING" and self.bot.cooldown_rounds_remaining > 0:
+            breakdown.append("Cổng 2: cooldown sau chuỗi thua.")
+            return result("SKIP", "COOLING_DOWN")
+        if self.bot.issue_joined_midround:
+            breakdown.append("Cổng 3: JOINED_MIDROUND_OBSERVE_ONLY.")
+            return result("SKIP", "JOINED_MIDROUND_OBSERVE_ONLY")
+        if elapsed < observe_s:
+            breakdown.append("Cổng 3: đang quan sát dòng tiền đầu ván.")
+            return result("WAIT_OBSERVE", "WAIT_OBSERVE")
+        if self.bot.ws_tick_count < 3 or self.bot.ws_total_players < MIN_SAMPLE_PLAYERS:
+            breakdown.append("Cổng 3: EXTEND_OBSERVE_LOW_SAMPLE.")
+            return result("WAIT_OBSERVE", "EXTEND_OBSERVE_LOW_SAMPLE")
+        if house["verdict"] == "SHADY_ANOMALY_SKIP":
+            breakdown.append("Cổng 4: bằng chứng Bayes yêu cầu bỏ ván.")
+            return result("SKIP", "SKIP")
+        if gambler["crowd_tilt_score"] >= 75 and house["house_round_threat_score"] >= 60:
+            breakdown.append("Cổng 4: bẫy kép tâm lý đám đông và nhà cái.")
+            return result("SKIP", "SKIP")
+        if skip["scan_action"] == "HARD_SKIP":
+            breakdown.append("Cổng 4: SkipAI phủ quyết.")
+            return result("SKIP", "SKIP")
+        best_risk = best["effective_risk"] if best else 95.0
+        readiness = max(0.0, min(100.0, 100 - .40 * house["house_round_threat_score"]
+                    - .25 * gambler["crowd_tilt_score"] - .20 * best_risk))
+        if live_cd > self.bot.skip_cutoff:
+            if not (skip["scan_action"] == "LOCK_GOOD_ROOM"
+                    and house["verdict"] == "SAFE_TO_ENGAGE"
+                    and gambler["verdict"] == "CALM_CROWD" and readiness >= 68 and best):
+                breakdown.append("Cổng 4: tiếp tục quét đến cutoff.")
+                return result("WAIT_SCAN", "WAIT_SCAN", readiness=readiness)
+        else:
+            forbidden = (readiness < 50 or
+                         house["verdict"] in {"HOUSE_TRAP_SKIP", "SHADY_ANOMALY_SKIP"} or
+                         best_risk > 45)
+            if forbidden and not self.bot.allow_cutoff_fallback:
+                breakdown.append("Cổng 4: cutoff mặc định SKIP để giữ vốn.")
+                return result("SKIP", "SKIP", readiness=readiness)
+        if not best or set(best["tags"]).intersection(
+                {"EMPTY_OR_DUST_ROOM", "SELF_SOLO_TARGET", "SELF_WHALE_RISK"}):
+            breakdown.append("Cổng 4: phòng tốt nhất không hợp lệ.")
+            return result("SKIP", "SKIP", readiness=readiness)
+        mult = .50 if readiness >= 80 else .35 if readiness >= 65 else .20 if readiness >= 50 else 0
+        if (
+            stage == "STAGE_1_EUPHORIA_WIN"
+            or house.get("retention_trap_signals")
+            or house["house_bias_audit"]["edge_confidence"] <= .20
+        ):
+            mult = min(.25, mult * .5)
+        mult = min(mult, self.bot.max_bet_multiplier, house["max_allowed_mult"], .50)
+        if mult <= 0:
+            breakdown.append("Cổng 4: hệ số cược bằng 0.")
+            return result("SKIP", "SKIP", readiness=readiness)
+        breakdown.append("Cổng 4: đạt tiêu chí phòng thủ.")
+        return result("PLAY", "PLAY", mult, best["room_id"], readiness)
 
 
 class GameBot(threading.Thread):
@@ -686,10 +1021,17 @@ class GameBot(threading.Thread):
         secret_key,
         bet_amount,
         asset_type="BUILD",
-        ai_to_follow="5",
+        ai_to_follow="arbiter",
         stop_loss: float = 0.0,
         capital_preservation_threshold: float = 0.0,
         allow_skip_extreme: bool = False,
+        observe_seconds: float = 30.0,
+        skip_cutoff: float = 13.5,
+        max_rounds: int = 0,
+        max_session_minutes: float = 0.0,
+        take_profit: float = 0.0,
+        allow_cutoff_fallback: bool = False,
+        max_bet_multiplier: float = 0.50,
     ):
         super().__init__(daemon=True)
 
@@ -709,6 +1051,20 @@ class GameBot(threading.Thread):
         self.killed_room: Optional[int] = None
         self.round_index: int = 0
         self.total_rounds_played: int = 0
+        self.session_start_ts: float = time.time()
+        self.issue_joined_midround: bool = False
+        self.near_miss_count: int = 0
+        self.opening_flow_summary: Dict[str, Any] = {}
+        self._baseline_tick: Optional[int] = None
+        self._tick_at_30s_elapsed: Optional[int] = None
+        self._tick_at_18s_cd: Optional[int] = None
+        self.session_start_ts: float = time.time()
+        self.issue_joined_midround: bool = False
+        self.near_miss_count: int = 0
+        self.opening_flow_summary: Dict[str, Any] = {}
+        self._baseline_tick: Optional[int] = None
+        self._tick_at_30s_elapsed: Optional[int] = None
+        self._tick_at_18s_cd: Optional[int] = None
         
         self.room_state: Dict[int, Dict[str, Any]] = {r: {"players": 0, "bet": 0, "player_influx": 0, "last_players": 0} for r in ROOM_ORDER}
         self.room_stats: Dict[int, Dict[str, Any]] = {r: {"kills": 0, "survives": 0, "last_kill_round": None, "last_players": 0, "last_bet": 0, "last_influx": 0} for r in ROOM_ORDER}
@@ -738,13 +1094,23 @@ class GameBot(threading.Thread):
         self._round_tick_history: Dict[int, deque] = {}
         self._prelock_snapshots: Dict[int, Dict[str, Any]] = {}
         self._house_bias_tracker = HouseBiasTracker()
+        self._last_whale_rooms = set()
+        self._last_fomo_rooms = set()
+        self._last_thin_rooms = set()
+        self._last_late_snipe_rooms = set()
 
         self.use_autobet: bool = True # Bot này luôn tự cược
         self.stop_loss: float = max(0.0, float(stop_loss or 0.0))
         self.capital_preservation_threshold: float = float(capital_preservation_threshold or 0.0)
         self.auto_bet_paused: bool = False
         self.allow_skip_extreme: bool = bool(allow_skip_extreme)
-        self.max_bet_multiplier: float = 1.0
+        self.observe_seconds = max(30.0, min(45.0, float(observe_seconds)))
+        self.skip_cutoff = max(10.8, min(18.0, float(skip_cutoff)))
+        self.max_rounds = max(0, int(max_rounds))
+        self.max_session_minutes = max(0.0, float(max_session_minutes))
+        self.take_profit = max(0.0, float(take_profit))
+        self.allow_cutoff_fallback = bool(allow_cutoff_fallback)
+        self.max_bet_multiplier: float = min(1.0, max(0.0, float(max_bet_multiplier)))
         self.min_confidence_for_bet_increase: float = 0.7 
 
         self.bet_history: deque = deque(maxlen=500)
@@ -760,6 +1126,8 @@ class GameBot(threading.Thread):
         self._room_switch_lock = threading.Lock()
         self._room_switch_states: Dict[int, Dict[str, Any]] = {}
         self._ai_skip_scan_states: Dict[int, Dict[str, Any]] = {}
+        self._skip_last_ws_tick_count: int = -1
+        self._skip_scan_count: int = 0
 
         # --- Đồng bộ thời gian & trạng thái trực tiếp từ WebSocket ---
         self.ws_connected: bool = False
@@ -782,19 +1150,31 @@ class GameBot(threading.Thread):
 
         self.killer_history: List[Dict[str, Any]] = []
         self.stats = {
-            'ai1': {'games': 0, 'wins': 0, 'streak': 0, 'loss_streak': 0},
-            'ai2': {'games': 0, 'wins': 0, 'streak': 0, 'loss_streak': 0},
-            'ai3': {'games': 0, 'wins': 0, 'streak': 0, 'loss_streak': 0},
-            'adv': {'games': 0, 'wins': 0, 'streak': 0, 'loss_streak': 0}
+            'house': {'games': 0, 'wins': 0, 'streak': 0, 'loss_streak': 0,
+                      'saved_losses': 0, 'missed_wins': 0, 'avoid_accuracy': 0.0},
+            'gambler': {'games': 0, 'wins': 0, 'streak': 0, 'loss_streak': 0,
+                        'saved_losses': 0, 'missed_wins': 0, 'avoid_accuracy': 0.0},
+            'skip': {'games': 0, 'wins': 0, 'losses': 0, 'plays': 0, 'skips': 0,
+                     'saved_losses': 0, 'missed_wins': 0, 'win_rate': 0.0,
+                     'streak': 0, 'loss_streak': 0},
+            'arbiter': {'games': 0, 'wins': 0, 'losses': 0, 'plays': 0, 'skips': 0,
+                        'saved_losses': 0, 'missed_wins': 0, 'win_rate': 0.0,
+                        'streak': 0, 'loss_streak': 0}
         }
         self.scored_issue: set = set()
-        self.pending_choices: Dict[str, Optional[str]] = {'ai1': None, 'ai2': None, 'ai3': None, 'adv': None, 'user_choice': None}
+        self.pending_choices: Dict[str, Optional[str]] = {
+            'house': None, 'gambler': None, 'skip': None, 'arbiter': None,
+            'user_choice': None
+        }
         self.is_fallback_mode: bool = False
 
-        # --- AI Instance ---
-        self.ai_system = AdvancedAISystem()
+        # --- 4 psychology modules ---
         self.psychology_ai = PsychologyBehaviorAI()
         self.crowd_intelligence = CrowdAndHouseIntelligenceEngine(self)
+        self.house_ai = HousePsychologyAI(self)
+        self.gambler_ai = GamblerPsychologyAI(self)
+        self.skip_ai = SkipPsychologyAI(self)
+        self.arbiter_ai = ArbiterDecisionAI(self)
 
     def notify(self, message: str, level: int = logging.INFO):
         logger.log(level, message)
@@ -1190,23 +1570,26 @@ class GameBot(threading.Thread):
             metric = room_metrics.get(switched_room_id, {})
             switch_state = self.get_room_switch_state(int(audit_report.get("issue_id") or 0))
             recommendation = switch_state.get("recommendation") or {}
-            old_risk = float(recommendation.get("to_risk_score", metric.get("risk_score", 0.0)) or 0.0)
-            new_risk = float(metric.get("risk_score", findings.get("room_risk_scores", {}).get(str(switched_room_id), old_risk)) or 0.0)
+            old_risk = float(recommendation.get("to_risk_score", metric.get("composite_risk_score", 0.0)) or 0.0)
+            new_risk = float(metric.get("composite_risk_score",
+                                        metric.get("risk_score",
+                                                   findings.get("room_risk_scores", {}).get(str(switched_room_id), old_risk))) or 0.0)
             bet_share_jump = float(metric.get("bet_share_jump", 0.0) or 0.0)
             is_empty = (
                 int(metric.get("players", 0) or 0) == 0
                 or float(metric.get("bet", 0.0) or 0.0) <= 0
             )
+            tags = set(metric.get("tags", []))
         if new_risk - old_risk > 15.0:
-            return False, "SWITCHED_ROOM_SPIKED_ABORT"
+            return False, "PRE_BET_RISK_SPIKE_ABORT"
         if bet_share_jump >= 0.08:
-            return False, "SWITCHED_ROOM_SPIKED_ABORT"
-        if is_empty:
-            return False, "SWITCHED_ROOM_SPIKED_ABORT"
+            return False, "PRE_BET_RISK_SPIKE_ABORT"
+        if is_empty or tags.intersection({"EMPTY_OR_DUST_ROOM", "SELF_SOLO_TARGET"}):
+            return False, "PRE_BET_RISK_SPIKE_ABORT"
         if ws_age is None or ws_age > 3.5:
-            return False, "SWITCHED_ROOM_SPIKED_ABORT"
-        if live_cd is not None and live_cd <= 10.5:
-            return False, "SWITCHED_ROOM_SPIKED_ABORT"
+            return False, "PRE_BET_RISK_SPIKE_ABORT"
+        if live_cd is None or live_cd <= 10.5:
+            return False, "PRE_BET_RISK_SPIKE_ABORT"
         return True, ""
 
     def record_bet(self, issue: int, room_id: int, amount: float, resp: dict, algo_used: Optional[str] = None) -> dict:
@@ -1219,8 +1602,9 @@ class GameBot(threading.Thread):
             "issue": issue, "room": room_id, "amount": float(amount), "time": now,
             "balance_before": float(self.current_balance) if self.current_balance is not None else None,
             "resp": resp, "result": "Đang", "algo": algo_used, "delta": 0.0, 
+            "balance_diff_delta": None, "theoretical_pool_delta": None,
             "win_streak": self.win_streak, "lose_streak": self.lose_streak, "placed": success,
-            "strategy": "AI_SKIP_AUTO" if "AI_SKIP_AUTO" in (algo_used or "") else "OTHER",
+            "strategy": "skip" if "skip" in (algo_used or "").lower() else "arbiter",
         }
         self.bet_history.append(rec)
         if success:
@@ -1353,56 +1737,7 @@ class GameBot(threading.Thread):
             is_overdue = (rounds_since_kill.get(room_name, 0) > OVERDUE_THRESHOLD) if not self.is_fallback_mode else False
             trends[room_name] = (trend_diff, is_overdue, rounds_since_kill.get(room_name, 0) if not self.is_fallback_mode else 0)
         
-        if not self.ai_system.is_trained and not self.is_fallback_mode and len(data_100_list) > 50:
-            self.notify("🤖[GameBot] Đang huấn luyện AI với dữ liệu lịch sử...")
-            training_data = []
-            history_for_training = []
-            for issue in reversed(data_100_list):
-                try:
-                    room_id = int(issue.get('killed_room_id'))
-                    room_name = ROOM_NAMES.get(room_id)
-                    if room_name:
-                        prior_10 = history_for_training[-10:]
-                        prior_100 = history_for_training[-100:]
-                        if len(history_for_training) < 15:
-                            history_for_training.append({'issue': issue.get('issue_id'), 'room': room_name})
-                            continue
-                        prior_counts_10 = Counter(item["room"] for item in prior_10)
-                        prior_counts_100 = Counter(item["room"] for item in prior_100)
-                        freq_10_denom = max(1, len(prior_10))
-                        freq_100_denom = max(1, len(prior_100))
-                        historical_rates_10 = {
-                            name: 100 - (prior_counts_10.get(name, 0) / freq_10_denom) * 100
-                            for name in ROOM_NAMES.values()
-                        }
-                        historical_rates_100 = {
-                            name: 100 - (prior_counts_100.get(name, 0) / freq_100_denom) * 100
-                            for name in ROOM_NAMES.values()
-                        }
-                        historical_trends = {
-                            name: (
-                                prior_counts_10.get(name, 0) / freq_10_denom
-                                - prior_counts_100.get(name, 0) / freq_100_denom,
-                                False,
-                                0,
-                            )
-                            for name in ROOM_NAMES.values()
-                        }
-                        training_data.append({
-                            'rates_10': historical_rates_10,
-                            'rates_100': historical_rates_100,
-                            'trends': historical_trends,
-                            'history': history_for_training.copy(),
-                            'timestamp': datetime.fromtimestamp(issue.get('create_time', time.time()), tz),
-                            'actual_room': room_name
-                        })
-                        history_for_training.append({'issue': issue.get('issue_id'), 'room': room_name})
-                except Exception:
-                    pass
-            self.ai_system.train_models(training_data, {})
-        
-        best_room, confidence, model_predictions = self.ai_system.predict_advanced(self.room_state, rates_10, rates_100, trends, self.killer_history)
-        
+        # API history is retained as an empirical baseline only; it never selects a safe room.
         final_rates = {}
         for name in ROOM_NAMES.values():
             base_rate = (rates_10.get(name, 100) * 0.4 + rates_100.get(name, 100) * 0.6)
@@ -1411,81 +1746,7 @@ class GameBot(threading.Thread):
                 base_rate -= (trend_diff * TREND_MULTIPLIER)
             final_rates[name] = base_rate
         
-        cold_rooms = [r for r, (td, iso, _) in trends.items() if td < -0.05]
-        ai1_choice = max([(room, final_rates[room]) for room in cold_rooms], key=lambda x: x[1])[0] if cold_rooms else "N/A"
-        
-        hot_rooms = [r for r, (td, iso, _) in trends.items() if td > 0.05]
-        ai2_choice = max([(room, final_rates[room]) for room in hot_rooms], key=lambda x: x[1])[0] if hot_rooms else "N/A"
-        
-        stable_rooms = [r for r, (td, _, _) in trends.items() if -0.05 <= td <= 0.05]
-        ai3_choice = max([(room, final_rates[room]) for room in stable_rooms], key=lambda x: x[1])[0] if stable_rooms else "N/A"
-        
-        advanced_choice = best_room
-        
-        def prioritize_low_bet_amount(choices: List[str]) -> str:
-            if not choices:
-                return "N/A"
-            
-            valid_choices = [choice for choice in choices if choice in final_rates]
-            if not valid_choices:
-                return "N/A"
-            total_players = sum(
-                max(0, int(room.get("players", 0) or 0))
-                for room in self.room_state.values()
-            )
-            total_bet = sum(
-                max(0.0, float(room.get("bet", 0.0) or 0.0))
-                for room in self.room_state.values()
-            )
-            avg_bets = {
-                rid: (
-                    max(0.0, float(self.room_state.get(rid, {}).get("bet", 0.0) or 0.0))
-                    / max(1, int(self.room_state.get(rid, {}).get("players", 0) or 0))
-                )
-                for rid in ROOM_ORDER
-            }
-            populated_avg_bets = [
-                avg_bets[rid] for rid in ROOM_ORDER
-                if int(self.room_state.get(rid, {}).get("players", 0) or 0) > 0
-            ]
-            mean_avg_bet = (
-                sum(populated_avg_bets) / len(populated_avg_bets)
-                if populated_avg_bets else 0.0
-            )
-            ranked = []
-            for room_name in valid_choices:
-                rid = room_names_to_id.get(room_name)
-                if rid is None:
-                    continue
-                room = self.room_state.get(rid, {})
-                bet = max(0.0, float(room.get("bet", 0.0) or 0.0))
-                players = max(0, int(room.get("players", 0) or 0))
-                bet_share = bet / total_bet if total_bet else 0.0
-                player_share = players / total_players if total_players else 0.0
-                divergence = bet_share - player_share
-                avg_pressure = (
-                    max(0.0, avg_bets[rid] / mean_avg_bet - 1.0)
-                    if mean_avg_bet > 0 else 0.0
-                )
-                crowd_penalty = min(
-                    15.0,
-                    max(0.0, bet_share - 0.125) * 60.0
-                    + max(0.0, divergence) * 40.0
-                    + avg_pressure * 3.0,
-                )
-                score = final_rates[room_name] - crowd_penalty
-                issue_rotation = (
-                    (rid - (int(self.issue_id or 0) % len(ROOM_ORDER)) - 1)
-                    % len(ROOM_ORDER)
-                )
-                ranked.append((score, -crowd_penalty, -issue_rotation, room_name))
-            return max(ranked)[3] if ranked else "N/A"
-
-        ai1_choice = prioritize_low_bet_amount(cold_rooms)
-        ai2_choice = prioritize_low_bet_amount(hot_rooms)
-        ai3_choice = prioritize_low_bet_amount(stable_rooms)
-
-        patterns = self.ai_system.pattern_detector.detect_patterns(self.killer_history)
+        patterns = PatternDetector().detect_patterns(self.killer_history)
         sorted_rates = sorted(final_rates.items(), key=lambda x: x[1], reverse=True)
         
         try:
@@ -1513,7 +1774,8 @@ class GameBot(threading.Thread):
         except Exception as e:
             logger.error(f"Database save error: {e}")
 
-        return current_issue_id, sorted_rates, current_killed_room_name, trends, ai1_choice, ai2_choice, ai3_choice, advanced_choice, confidence, patterns
+        return (current_issue_id, sorted_rates, current_killed_room_name, trends,
+                "N/A", "N/A", "N/A", "N/A", 0.0, patterns)
 
     def analysis_loop(self):
         while not self.stop_flag:
@@ -2042,14 +2304,22 @@ class GameBot(threading.Thread):
             last_killed_room = self.last_killed_room
             new_snapshot: Dict[int, Dict[str, Any]] = {}
             for room_id in ROOM_ORDER:
-                metric = metrics.get(room_id) or {}
-                ws_risk = max(0.0, min(95.0, float(metric.get("risk_score", 95.0))))
-                final_rate = metric.get("final_rate")
-                if final_rate is not None and len(self.killer_history) >= 10:
-                    historical_risk = max(0.0, min(95.0, 100.0 - float(final_rate)))
-                    composite_risk = 0.90 * ws_risk + 0.10 * historical_risk
-                else:
-                    composite_risk = ws_risk
+                metric = dict(metrics.get(room_id) or {})
+                metric.update(self.crowd_intelligence.analyze_room(
+                    room_id,
+                    metric,
+                    self._round_tick_history.get(issue_id, deque()),
+                    self.base_bet,
+                    min(.50, self.max_bet_multiplier),
+                ))
+                metrics[room_id] = metric
+                composite_risk = max(
+                    0.0, min(95.0, float(metric.get("composite_risk_score", 95.0)))
+                )
+                ws_risk = max(
+                    0.0, min(95.0, float(metric.get("house_risk_score", composite_risk)))
+                )
+                final_rate = None
 
                 previous = scan["prev_snapshot"].get(room_id)
                 previous_ema = scan["ema_risk_by_room"].get(room_id, composite_risk)
@@ -2070,13 +2340,7 @@ class GameBot(threading.Thread):
                 bet_share_jump = (
                     bet_share - previous["bet_share"] if previous is not None else 0.0
                 )
-                tags = []
-                if metric.get("is_whale"):
-                    tags.append("WHALE")
-                if metric.get("is_fomo"):
-                    tags.append("FOMO")
-                if metric.get("is_post_kill"):
-                    tags.append("POST_KILL")
+                tags = list(metric.get("tags", []))
                 if bet_share >= 0.30:
                     tags.append("HIGH_BET")
                 if risk_delta > 4.0 or risk_slope > 4.0:
@@ -2113,10 +2377,8 @@ class GameBot(threading.Thread):
 
                 player_share = float(metric.get("player_share", 0.0))
                 divergence = float(metric.get("divergence", 0.0))
-                whale_zscore = float(metric.get("whale_zscore", 0.0))
-                final_rate_value = (
-                    float(final_rate) if final_rate is not None else 0.0
-                )
+                whale_zscore = float(metric.get("whale_zscore_robust", 0.0))
+                final_rate_value = 0.0
                 new_snapshot[room_id] = {
                     "room_id": room_id,
                     "ws_risk_score": round(ws_risk, 2),
@@ -2192,7 +2454,6 @@ class GameBot(threading.Thread):
                     abs(item["divergence"]),
                     item["whale_zscore"],
                     killed_penalty,
-                    -item["final_rate"],
                     abs(item["player_share"] - 0.125),
                     room_rotation,
                 )
@@ -2513,7 +2774,7 @@ class GameBot(threading.Thread):
                     ((avg_bets[rid] - median_avg) / max(1e-9, median_avg) if median_avg > 0 else 0.0)
                 )
                 cached_r = per_room_cached.get(rid, {})
-                risk_score = cached_r.get("risk_score", 8.0)
+                risk_score = cached_r.get("composite_risk_score", 0.0)
                 is_whale = divergences[rid] >= 0.08 and zscore >= 1.8
                 is_fomo = players >= 2 and bet > 0 and divergences[rid] <= -0.05
                 td, iso, since_kill = trend_map.get(rid, (0.0, False, 0))
@@ -2534,6 +2795,10 @@ class GameBot(threading.Thread):
                     "is_overdue": bool(iso),
                     "since_kill": since_kill,
                     "risk_score": risk_score,
+                    "house_risk_score": float(cached_r.get("house_risk_score", 0.0)),
+                    "projected_room_share": float(cached_r.get("projected_room_share", 0.0)),
+                    "tags": list(cached_r.get("tags", [])),
+                    "bet_share_jump": float(cached_r.get("bet_share_jump", 0.0)),
                     "is_whale": is_whale,
                     "is_fomo": is_fomo,
                     "is_last_killed": (rid == self.last_killed_room),
@@ -2541,15 +2806,15 @@ class GameBot(threading.Thread):
                 })
 
             ai_labels = {
-                "ai1": "ai1 (Lạnh)",
-                "ai2": "ai2 (Nóng)",
-                "ai3": "ai3 (Ổn định)",
-                "adv": "adv (ML)",
+                "house": "House AI (Nhà cái)",
+                "gambler": "Gambler AI (Con bạc)",
+                "skip": "Skip AI (+Nhà cái)",
+                "arbiter": "Arbiter AI (Chốt cược)",
             }
             bq = metrics_cache.get("branch_quality", {})
             choices_map = metrics_cache.get("choices_by_ai", self.pending_choices)
             ai_branches = []
-            for key in ("ai1", "ai2", "ai3", "adv"):
+            for key in ("house", "gambler", "skip", "arbiter"):
                 st = self.stats[key]
                 games = int(st.get("games", 0))
                 wins = int(st.get("wins", 0))
@@ -2561,10 +2826,8 @@ class GameBot(threading.Thread):
                     status_text = "N/A (0 trọng số)"
                 elif loss_streak >= 2:
                     status_text = "THUA LIÊN TIẾP (0)"
-                elif key == "adv" and (games < 20 or win_rate <= 0.875):
-                    status_text = "GUARD RÒ RỈ (<20v / <=87.5%)"
-                elif key != "adv" and (games < 10 or win_rate <= 0.80):
-                    status_text = "CHƯA ĐỦ MẪU (<10v / <=80%)"
+                elif key in ("house", "gambler"):
+                    status_text = f"Saved {st.get('saved_losses', 0)} | Né {st.get('avoid_accuracy', 0.0):.0%}"
                 elif trusted:
                     status_text = "TIN CẬY"
                 else:
@@ -2617,6 +2880,7 @@ class GameBot(threading.Thread):
                     "last_killed_room": self.last_killed_room,
                     "killed_room": self.killed_room,
                     "is_fallback_mode": self.is_fallback_mode,
+                    "round_phase": audit.get("round_phase", "LOCKED_ANALYSIS_ONLY") if audit else "LOCKED_ANALYSIS_ONLY",
                 },
                 "account": {
                     "user_id": self.USER_ID,
@@ -2635,6 +2899,16 @@ class GameBot(threading.Thread):
                     "ai_skip_auto_win_rate": (
                         self.ai_skip_auto_wins / (self.ai_skip_auto_wins + self.ai_skip_auto_losses)
                         if self.ai_skip_auto_wins + self.ai_skip_auto_losses else 0.0
+                    ),
+                    "arbiter_wins": self.stats["arbiter"]["wins"],
+                    "arbiter_losses": self.stats["arbiter"]["losses"],
+                    "arbiter_saved": self.stats["arbiter"]["saved_losses"],
+                    "session_elapsed_min": max(0.0, (now - self.session_start_ts) / 60.0),
+                    "drawdown_pct": max(
+                        0.0,
+                        ((self.peak_balance or self.current_balance or 0.0)
+                         - (self.current_balance or self.peak_balance or 0.0))
+                        / max(1e-9, self.peak_balance or 1.0) * 100.0,
                     ),
                     "auto_bet_paused": self.auto_bet_paused,
                     "stop_loss": self.stop_loss,
@@ -2721,30 +2995,68 @@ class GameBot(threading.Thread):
             self.ws_countdown_ts = now
         if self.ws_initial_countdown is None or count_val > self.ws_initial_countdown:
             self.ws_initial_countdown = count_val
-        if count_val <= 11.5 and not self.prediction_locked:
-            self.prediction_locked = True
+        if count_val <= 11.5:
             issue_id = int(self.issue_id or 0)
             if issue_id and issue_id not in self._prelock_snapshots:
+                self.prediction_locked = True
                 metrics = {}
+                flags_by_room = {}
                 for rid in ROOM_ORDER:
                     rs = self.room_state.get(rid, {})
+                    analyzed = self._last_room_metrics.get("per_room", {}).get(rid, {})
                     players = int(rs.get("players", 0) or 0)
                     bet = float(rs.get("bet", 0.0) or 0.0)
+                    successful = any(
+                        int(b.get("issue", -1)) == issue_id
+                        and int(b.get("room", -1)) == rid
+                        and bool(b.get("placed"))
+                        for b in self.bet_history
+                    )
+                    tags = list(analyzed.get("tags", []))
                     metrics[rid] = {
                         "players": players,
                         "bet": bet,
                         "bet_share": bet / max(1e-9, float(self.ws_total_bet)),
                         "player_share": players / max(1, int(self.ws_total_players)),
                         "avg_bet": rs.get("avg_bet", 0.0),
-                        "whale_zscore_robust": rs.get("whale_zscore", 0.0),
+                        "whale_zscore_robust": analyzed.get("whale_zscore_robust", rs.get("whale_zscore", 0.0)),
                         "is_whale": rid in getattr(self, "_last_whale_rooms", set()),
                         "is_fomo": rid in getattr(self, "_last_fomo_rooms", set()),
                         "is_thin": players <= 1 or bet <= 0,
-                        "is_late_snipe": bool(rs.get("bet_influx", 0.0) >= max(1.0, bet * 0.15)),
+                        "is_late_snipe": rid in getattr(self, "_last_late_snipe_rooms", set()),
                         "is_last_killed": rid == self.last_killed_room,
-                        "is_self_room": False,
+                        "is_self_room": rid == self.predicted_room or successful,
+                        "flags": tags,
                     }
-                self._prelock_snapshots[issue_id] = {"issue_id": issue_id, "room_metrics": metrics}
+                    flags_by_room[rid] = tags
+                placed_bet = next((
+                    b for b in reversed(self.bet_history)
+                    if int(b.get("issue", -1)) == issue_id and b.get("placed")
+                ), {})
+                snapshot = {
+                    "issue_id": issue_id,
+                    "room_metrics": metrics,
+                    "user_bet_room_id": placed_bet.get("room", self.predicted_room),
+                    "user_bet_amount": float(placed_bet.get("amount", 0.0) or 0.0),
+                    "flags": flags_by_room,
+                }
+                with self._state_lock:
+                    self._prelock_snapshots[issue_id] = snapshot
+                try:
+                    with sqlite3.connect(DATABASE_PATH) as conn:
+                        conn.execute(
+                            """INSERT OR REPLACE INTO ws_prelock_snapshots
+                               (issue_id,asset_type,room_metrics_json,killed_room_id,
+                                user_bet_room_id,user_bet_amount,flags_json,ts)
+                               VALUES (?,?,?,?,?,?,?,?)""",
+                            (str(issue_id), self.selected_currency_unit,
+                             json.dumps(metrics), None,
+                             snapshot["user_bet_room_id"],
+                             snapshot["user_bet_amount"],
+                             json.dumps(flags_by_room), datetime.now(tz).isoformat())
+                        )
+                except sqlite3.Error as exc:
+                    logger.error(f"Failed to persist prelock snapshot: {exc}")
 
     def on_ws_open(self, ws):
         with self._state_lock:
@@ -2790,7 +3102,7 @@ class GameBot(threading.Thread):
             if placed_room == int(krid):
                 rec["result"] = "Thua"
                 rec["delta"] = -float(rec.get("amount", 0.0))
-                if rec.get("strategy") == "AI_SKIP_AUTO":
+                if rec.get("strategy") == "skip":
                     self.ai_skip_auto_losses += 1
                 self.lose_streak += 1
                 self.win_streak = 0
@@ -2800,17 +3112,19 @@ class GameBot(threading.Thread):
                     self.cooldown_rounds_remaining = 4 if self.lose_streak >= 3 else 2
             else:
                 rec["result"] = "Thắng"
-                if rec.get("strategy") == "AI_SKIP_AUTO":
+                if rec.get("strategy") == "skip":
                     self.ai_skip_auto_wins += 1
                 # Không suy ra thưởng cố định 7x. Ưu tiên chênh lệch số dư thực tế,
                 # nếu chưa có dữ liệu thì đánh dấu để cập nhật sau khi fetch wallet.
                 before = rec.get("balance_before")
                 after = rec.get("balance_after")
-                rec["delta"] = (
+                rec["balance_diff_delta"] = (
                     float(after) - float(before)
                     if before is not None and after is not None
                     else "pending_balance_diff"
                 )
+                rec["delta"] = rec["balance_diff_delta"]
+                rec["theoretical_pool_delta"] = None
                 self.win_streak += 1
                 self.lose_streak = 0
                 self.cooldown_rounds_remaining = 0
@@ -2883,8 +3197,17 @@ class GameBot(threading.Thread):
                     self.ws_connected = True
                     if new_issue is not None and new_issue != self.issue_id:
                         is_new_issue = True
+                        first_observed_issue = self.issue_id is None
+                        initial_countdown_hint = self._extract_ws_countdown(data)
                         self.issue_id = new_issue
                         self.issue_start_ts = now_ts
+                        self.issue_joined_midround = bool(
+                            first_observed_issue
+                            and (
+                                initial_countdown_hint is None
+                                or initial_countdown_hint <= OBSERVE_FIRST_SECONDS
+                            )
+                        )
                         self.round_index += 1
                         self.count_down = None
                         self.ws_countdown_ts = None
@@ -2895,11 +3218,17 @@ class GameBot(threading.Thread):
                         self.predicted_room = None
                         self._live_preview_report = None
                         self._last_analyze_ts = 0.0
-                        self.pending_choices = {'ai1': None, 'ai2': None, 'ai3': None, 'adv': None, 'user_choice': None}
-                        if self.cooldown_rounds_remaining > 0:
-                            self.cooldown_rounds_remaining -= 1
+                        self.pending_choices = {
+                            'house': None, 'gambler': None, 'skip': None,
+                            'arbiter': None, 'user_choice': None
+                        }
+                        self._baseline_tick = None
+                        self._tick_at_30s_elapsed = None
+                        self._tick_at_18s_cd = None
                         self.room_state = {
-                            r: {"players": 0, "bet": 0.0, "player_influx": 0, "last_players": 0}
+                            r: {"players": 0, "bet": 0.0, "player_influx": 0,
+                                "last_players": 0, "avg_bet": 0.0,
+                                "bet_influx": 0.0, "avg_bet_delta": 0.0}
                             for r in ROOM_ORDER
                         }
                         for r in ROOM_ORDER:
@@ -2951,9 +3280,9 @@ class GameBot(threading.Thread):
                     self.ws_last_stat_ts = now_ts
                     self.ws_tick_count += 1
                     ws_tick_count = self.ws_tick_count
+                    ws_cd = self._extract_ws_countdown(data)
                     # RoundTickRecorder: snapshot WS sạch, chênh lệch theo tick/baseline.
                     try:
-                        with self._state_lock:
                             avg_values = [
                                 float(self.room_state[r].get("avg_bet", 0.0) or 0.0)
                                 for r in ROOM_ORDER
@@ -2964,13 +3293,23 @@ class GameBot(threading.Thread):
                                 float(np.median([abs(v - median_avg) for v in avg_values]))
                                 if avg_values else 0.0
                             )
+                            previous_tick = self._round_tick_history.get(
+                                int(self.issue_id or 0), deque()
+                            )
+                            previous_total_bet = (
+                                float(previous_tick[-1].get("total_bet", 0.0))
+                                if previous_tick else float(self.ws_total_bet)
+                            )
                             tick = {
                                 "tick_no": ws_tick_count,
                                 "ts": now_ts,
-                                "count_down": self.count_down,
+                                "count_down": ws_cd if ws_cd is not None else self.count_down,
                                 "total_players": self.ws_total_players,
                                 "total_bet": self.ws_total_bet,
-                                "pool_growth_rate": 0.0,
+                                "pool_growth_rate": (
+                                    (float(self.ws_total_bet) - previous_total_bet)
+                                    / max(1e-9, previous_total_bet)
+                                ),
                                 "hhi_bet": 0.0,
                                 "entropy_bet": 0.0,
                                 "rooms": {},
@@ -3007,13 +3346,25 @@ class GameBot(threading.Thread):
                             history = self._round_tick_history.setdefault(
                                 int(self.issue_id or 0), deque(maxlen=40)
                             )
+                            if self._baseline_tick is None and self.ws_total_players >= 6:
+                                self._baseline_tick = ws_tick_count
+                            if (
+                                self._tick_at_30s_elapsed is None
+                                and self.issue_start_ts is not None
+                                and now_ts - self.issue_start_ts >= OBSERVE_FIRST_SECONDS
+                            ):
+                                self._tick_at_30s_elapsed = ws_tick_count
+                            if self._tick_at_18s_cd is None and ws_cd is not None and ws_cd <= 18:
+                                self._tick_at_18s_cd = ws_tick_count
+                            tick["baseline_tick"] = self._baseline_tick
+                            tick["tick_at_30s_elapsed"] = self._tick_at_30s_elapsed
+                            tick["tick_at_18s_cd"] = self._tick_at_18s_cd
                             history.append(tick)
                             while len(self._round_tick_history) > 50:
                                 oldest = next(iter(self._round_tick_history))
                                 del self._round_tick_history[oldest]
                     except Exception as exc:
                         self.log_debug(f"RoundTickRecorder error: {exc}")
-                    ws_cd = self._extract_ws_countdown(data)
                     self._apply_ws_countdown(ws_cd)
 
                 if is_new_issue:
@@ -3055,6 +3406,28 @@ class GameBot(threading.Thread):
                             res_issue = new_issue if new_issue is not None else self.issue_id
                             killed_room_name = ROOM_NAMES.get(krid, "N/A")
 
+                            prelock = self._prelock_snapshots.get(int(res_issue or 0))
+                            if prelock:
+                                self._house_bias_tracker.observe(prelock, krid)
+                                try:
+                                    with sqlite3.connect(DATABASE_PATH) as bias_conn:
+                                        bias_conn.execute(
+                                            """UPDATE ws_prelock_snapshots
+                                               SET killed_room_id=? WHERE issue_id=?""",
+                                            (krid, str(res_issue)),
+                                        )
+                                        for vector_key, values in self._house_bias_tracker.stats.items():
+                                            bias_conn.execute(
+                                                """INSERT OR REPLACE INTO house_bias_stats
+                                                   (vector_key,hits,trials,sum_expected,sum_var,ts)
+                                                   VALUES (?,?,?,?,?,?)""",
+                                                (vector_key, values["hits"], values["trials"],
+                                                 values["sum_expected"], values["sum_var"],
+                                                 datetime.now(tz).isoformat()),
+                                            )
+                                except sqlite3.Error as exc:
+                                    logger.error(f"Failed to persist Bayes result: {exc}")
+
                             if res_issue and res_issue not in self.scored_issue:
                                 logger.info(f"Scoring result for issue {res_issue}. Killed: {killed_room_name}. Pending: {self.pending_choices}")
                                 
@@ -3071,16 +3444,71 @@ class GameBot(threading.Thread):
                                     else:
                                         self.stats[ai_key]['streak'] = 0
                                         self.stats[ai_key]['loss_streak'] += 1
+                                        self.stats[ai_key]['losses'] = self.stats[ai_key].get('losses', 0) + 1
+                                    if ai_key in ("skip", "arbiter"):
+                                        self.stats[ai_key]["plays"] += 1
+                                        completed = self.stats[ai_key]["wins"] + self.stats[ai_key]["losses"]
+                                        self.stats[ai_key]["win_rate"] = (
+                                            self.stats[ai_key]["wins"] / completed if completed else 0.0
+                                        )
                                     
-                                    self.ai_system.update_win_history(choice, is_win) 
                                     logger.info(f"AI {ai_key} predicted {choice}, actual {killed_room_name}, result {'Win' if is_win else 'Loss'}")
+
+                                report = self._live_preview_report or {}
+                                panel = report.get("ai_panel", {})
+                                best_room = (
+                                    report.get("override_room_id")
+                                    or panel.get("skip", {}).get("tracking_best_room_id")
+                                )
+                                for ai_key in ("house", "gambler"):
+                                    avoided = panel.get(ai_key, {}).get("avoid_rooms", [])
+                                    stat = self.stats[ai_key]
+                                    correct_avoid = int(krid in avoided)
+                                    stat["avoid_accuracy"] = (
+                                        stat["avoid_accuracy"] * max(0, stat["games"] - 1)
+                                        + correct_avoid
+                                    ) / max(1, stat["games"])
+                                    if correct_avoid:
+                                        stat["saved_losses"] += 1
+                                    elif self.pending_choices.get(ai_key) == killed_room_name:
+                                        stat["missed_wins"] += 1
+                                if report.get("decision") != "PLAY":
+                                    for ai_key in ("skip", "arbiter"):
+                                        self.stats[ai_key]["skips"] += 1
+                                        if best_room == krid:
+                                            self.stats[ai_key]["saved_losses"] += 1
+                                        else:
+                                            self.stats[ai_key]["missed_wins"] += 1
                                 
                                 self.scored_issue.add(res_issue)
                             
                             # Xử lý kết quả cược VÀ lấy record
                             bet_record = self._mark_bet_result_from_issue(res_issue, krid)
+                            if (
+                                self.cooldown_rounds_remaining > 0
+                                and (not bet_record or bet_record.get("result") != "Thua")
+                            ):
+                                self.cooldown_rounds_remaining = max(
+                                    0, self.cooldown_rounds_remaining - 1
+                                )
                         
                         # --- GỬI THÔNG BÁO KẾT QUẢ ---
+                        decision_report = self._live_preview_report or {}
+                        if decision_report and str(decision_report.get("issue_id")) == str(res_issue):
+                            was_play = decision_report.get("decision") == "PLAY"
+                            tracked_room = (
+                                decision_report.get("override_room_id")
+                                or decision_report.get("ai_panel", {}).get("skip", {}).get(
+                                    "tracking_best_room_id"
+                                )
+                            )
+                            outcome = (
+                                "win" if was_play and tracked_room != krid
+                                else "loss" if was_play
+                                else "saved_loss" if tracked_room == krid
+                                else "missed_win"
+                            )
+                            self._save_round_decision(decision_report, krid, outcome)
                         self.fetch_balances_3games() # Cập nhật số dư/lãi/lỗ
                         if bet_record:
                             bet_record["balance_after"] = (
@@ -3090,11 +3518,13 @@ class GameBot(threading.Thread):
                             if bet_record.get("result") == "Thắng":
                                 before = bet_record.get("balance_before")
                                 after = bet_record.get("balance_after")
-                                bet_record["delta"] = (
+                                bet_record["balance_diff_delta"] = (
                                     float(after) - float(before)
                                     if before is not None and after is not None
                                     else "pending_balance_diff"
                                 )
+                                bet_record["delta"] = bet_record["balance_diff_delta"]
+                                bet_record["theoretical_pool_delta"] = None
                         
                         result_message = (
                             f"--- 🤖[GameBot] Kết quả ván {res_issue} ---\n"
@@ -3285,6 +3715,54 @@ class GameBot(threading.Thread):
                     ts DATETIME
                 )
             ''')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS round_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_id TEXT,
+                    opening_json TEXT,
+                    ai_panel_json TEXT,
+                    entry_readiness REAL,
+                    slippage_stage TEXT,
+                    killed_room_id INTEGER,
+                    outcome TEXT,
+                    timestamp DATETIME
+                )
+            ''')
+            cursor.execute(
+                "SELECT vector_key,hits,trials,sum_expected,sum_var FROM house_bias_stats"
+            )
+            persisted = cursor.fetchall()
+            with self._state_lock:
+                for key, hits, trials, sum_expected, sum_var in persisted:
+                    if key in self._house_bias_tracker.stats:
+                        self._house_bias_tracker.stats[key] = {
+                            "hits": int(hits), "trials": int(trials),
+                            "sum_expected": float(sum_expected),
+                            "sum_var": float(sum_var),
+                        }
+            if not persisted:
+                cursor.execute(
+                    """SELECT room_metrics_json,killed_room_id
+                       FROM ws_prelock_snapshots
+                       WHERE killed_room_id IS NOT NULL
+                       ORDER BY ts DESC LIMIT 300"""
+                )
+                replay = cursor.fetchall()
+                for raw_metrics, killed_id in reversed(replay):
+                    try:
+                        self._house_bias_tracker.observe(
+                            {"room_metrics": json.loads(raw_metrics)}, int(killed_id)
+                        )
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        logger.warning("Skipping invalid persisted prelock snapshot during Bayes replay.")
+                for key, values in self._house_bias_tracker.stats.items():
+                    cursor.execute(
+                        """INSERT OR REPLACE INTO house_bias_stats
+                           (vector_key,hits,trials,sum_expected,sum_var,ts)
+                           VALUES (?,?,?,?,?,?)""",
+                        (key, values["hits"], values["trials"], values["sum_expected"],
+                         values["sum_var"], datetime.now(tz).isoformat()),
+                    )
             conn.commit()
             conn.close()
             logger.info("Database initialized successfully.")
@@ -3327,6 +3805,13 @@ class GameBot(threading.Thread):
             # Vòng lặp chính của AI (thay thế cho vòng lặp UI `rich`)
             while not self.stop_flag:
                 now = time.time()
+                if self.issue_id:
+                    self._run_arbiter_tick()
+                    time.sleep(0.5)
+                    continue
+                time.sleep(0.5)
+                continue
+
                 elapsed = now - (self.issue_start_ts or 0)
 
                 # Use cached AI choices so slow HTTP analysis cannot block WS auditing.
@@ -3604,6 +4089,300 @@ class GameBot(threading.Thread):
         finally:
             self.notify("🤖[GameBot] Đã dừng.")
 
+    def _round_timing(self):
+        now = time.time()
+        elapsed = max(0.0, now - (self.issue_start_ts or now))
+        _, live_cd, initial_cd, _ = self.get_synced_countdown()
+        cd_elapsed = (
+            max(0.0, float(initial_cd) - float(live_cd))
+            if initial_cd is not None and live_cd is not None else 0.0
+        )
+        effective_elapsed = max(elapsed, cd_elapsed)
+        initial = float(initial_cd) if initial_cd is not None else 60.0
+        if initial >= self.observe_seconds + MIN_DECISION_WINDOW_S:
+            observe_target = self.observe_seconds
+            clamp_flag = False
+        else:
+            observe_target = max(0.0, initial - MIN_DECISION_WINDOW_S)
+            clamp_flag = True
+        if self.issue_joined_midround and live_cd is not None and live_cd <= OBSERVE_FIRST_SECONDS:
+            phase = "OPENING_OBSERVE_30S"
+        elif effective_elapsed < observe_target and (live_cd is None or live_cd > 10.0):
+            phase = "OPENING_OBSERVE_30S"
+        elif live_cd is not None and live_cd <= LOCK_BUFFER_COUNTDOWN_S:
+            phase = "LOCKED_ANALYSIS_ONLY"
+        elif live_cd is not None and live_cd <= self.skip_cutoff:
+            phase = "FINAL_CUTOFF_WINDOW"
+        else:
+            phase = "DECISION_WINDOW"
+        return phase, effective_elapsed, observe_target, live_cd, clamp_flag
+
+    def _opening_flow(self, ticks):
+        room_current = self.room_state
+        pool_curve = [float(t.get("pool_growth_rate", 0.0)) for t in ticks]
+        first = ticks[0] if ticks else {}
+        first_rooms = first.get("rooms", {})
+        early_leader = max(
+            ROOM_ORDER,
+            key=lambda rid: float(first_rooms.get(rid, {}).get("bet_share", 0.0)),
+            default=None,
+        )
+        bait_reversals = sum(
+            1 for rid in ROOM_ORDER
+            if float(room_current[rid].get("bet_influx", 0.0)) < 0
+            and float(first_rooms.get(rid, {}).get("bet_share", 0.0)) >= .15
+        )
+        early_whales = [
+            rid for rid in ROOM_ORDER
+            if float(first_rooms.get(rid, {}).get("whale_zscore_robust", 0.0)) >= 1.8
+        ]
+        return {
+            "early_pool_velocity": pool_curve[0] if pool_curve else 0.0,
+            "pool_growth_curve": pool_curve[-30:],
+            "early_leader_room_id": early_leader,
+            "bait_reversal_count": bait_reversals,
+            "early_whale_rooms": early_whales,
+            "late_ambush_risk": any(
+                "LATE_SNIPE" in self._last_room_metrics.get("per_room", {}).get(rid, {}).get("tags", [])
+                for rid in ROOM_ORDER
+            ),
+            "post_kill_reaction": any(
+                "POST_KILL" in self._last_room_metrics.get("per_room", {}).get(rid, {}).get("tags", [])
+                for rid in ROOM_ORDER
+            ),
+            "overdue_magnet_rooms": [
+                rid for rid in ROOM_ORDER
+                if "OVERDUE_MAGNET" in self._last_room_metrics.get("per_room", {}).get(rid, {}).get("tags", [])
+            ],
+            "house_intent_early_score": max(
+                (self._last_room_metrics.get("per_room", {}).get(rid, {}).get("house_risk_score", 0.0)
+                 for rid in ROOM_ORDER), default=0.0
+            ),
+            "gambler_fomo_early_score": max(
+                (self._last_room_metrics.get("per_room", {}).get(rid, {}).get("psych_risk_score", 0.0)
+                 for rid in ROOM_ORDER), default=0.0
+            ),
+        }
+
+    def audit_round(self, choices, sorted_rates, patterns, elapsed, trends=None, adv_confidence=0.0):
+        """Evaluate the four live psychology modules; historical rates are telemetry only."""
+        with self._state_lock:
+            self.max_bet_multiplier = min(1.0, max(0.0, float(self.max_bet_multiplier)))
+            phase, effective_elapsed, observe_target, live_cd, clamped = self._round_timing()
+            per_room = {}
+            history = self._round_tick_history.get(int(self.issue_id or 0), deque())
+            latest = history[-1].get("rooms", {}) if history else {}
+            prev_metrics = self._last_room_metrics.get("per_room", {})
+            total_players = max(0, int(self.ws_total_players))
+            total_bet = max(0.0, float(self.ws_total_bet))
+            for rid in ROOM_ORDER:
+                rs = dict(self.room_state.get(rid, {}))
+                tick_metric = dict(latest.get(rid, {}))
+                players = int(rs.get("players", 0) or 0)
+                bet = float(rs.get("bet", 0.0) or 0.0)
+                player_share = players / max(1, total_players)
+                bet_share = bet / max(1e-9, total_bet)
+                previous = prev_metrics.get(rid, {})
+                bet_share_jump = bet_share - float(previous.get("bet_share", bet_share))
+                flow_metrics = {
+                    **tick_metric,
+                    "players": players, "bet": bet,
+                    "avg_bet": float(rs.get("avg_bet", 0.0) or 0.0),
+                    "player_share": player_share, "bet_share": bet_share,
+                    "divergence": bet_share - player_share,
+                    "player_influx": int(rs.get("player_influx", 0) or 0),
+                    "bet_influx": float(rs.get("bet_influx", 0.0) or 0.0),
+                    "bet_share_jump": bet_share_jump,
+                    "late_money_ratio": max(0.0, float(rs.get("bet_influx", 0.0) or 0.0))
+                                         / max(1.0, bet),
+                    "rounds_since_kill": max(
+                        0, self.round_index - int(self.room_stats[rid].get("last_kill_round") or 0)
+                    ),
+                    "whale_zscore_robust": float(tick_metric.get("whale_zscore_robust", 0.0) or 0.0),
+                }
+                per_room[rid] = {
+                    **flow_metrics,
+                    **self.crowd_intelligence.analyze_room(
+                        rid, flow_metrics, history, self.base_bet,
+                        min(.50, self.max_bet_multiplier)),
+                }
+            self._last_room_metrics = {
+                **self._last_room_metrics,
+                "per_room": per_room, "total_players": total_players,
+                "total_bet": total_bet, "trends": trends or {},
+                "rate_map": dict(sorted_rates or []),
+            }
+            self._last_whale_rooms = {r for r in ROOM_ORDER if "WHALE" in per_room[r]["tags"]}
+            self._last_fomo_rooms = {r for r in ROOM_ORDER if "FOMO" in per_room[r]["tags"]}
+            self._last_thin_rooms = {r for r in ROOM_ORDER if "EMPTY_OR_DUST_ROOM" in per_room[r]["tags"]}
+            self._last_late_snipe_rooms = {
+                r for r in ROOM_ORDER if {"BAIT_SWITCH", "LATE_SNIPE"}.intersection(per_room[r]["tags"])
+            }
+            history_ticks = list(history)
+
+        opening = self._opening_flow(history_ticks)
+        with self._state_lock:
+            self.opening_flow_summary = opening
+            bias_audit = self._house_bias_tracker.audit()
+        house = self.house_ai.analyze(bias_audit)
+        gambler = self.gambler_ai.analyze()
+        skip = self.skip_ai.analyze(house, gambler, phase)
+        arbiter = self.arbiter_ai.decide(
+            phase, effective_elapsed, observe_target, house, gambler, skip, live_cd
+        )
+        red_flags = []
+        if clamped:
+            red_flags.append("SHORT_ROUND_OBSERVE_CLAMPED")
+        if arbiter["gate"] == "JOINED_MIDROUND_OBSERVE_ONLY":
+            red_flags.append("JOINED_MIDROUND_OBSERVE_ONLY")
+        if arbiter["gate"] == "EXTEND_OBSERVE_LOW_SAMPLE":
+            red_flags.append("EXTEND_OBSERVE_LOW_SAMPLE")
+        if bias_audit["regime_hypothesis"] == "LIKELY_RANDOM_UNIFORM":
+            red_flags.append("LIKELY_RANDOM_UNIFORM")
+        panel = {"house": house, "gambler": gambler, "skip": skip, "arbiter": arbiter}
+        rankings = skip.get("room_ranking", [])
+        report = {
+            "issue_id": self.issue_id,
+            "decision": arbiter["decision"],
+            "override_room_id": arbiter["override_room_id"],
+            "stake_multiplier": arbiter["stake_multiplier"],
+            "red_flags": red_flags,
+            "behavioral_thesis": " | ".join(arbiter["decision_breakdown"]),
+            "room_switch": {"status": "idle"},
+            "betting_status": arbiter["gate"],
+            "per_room_metrics": per_room,
+            "room_safety_ranking": rankings,
+            "market_regime": bias_audit["regime_hypothesis"],
+            "house_bias_audit": bias_audit,
+            "round_phase": phase,
+            "opening_observe": {
+                "observe_target_s": observe_target,
+                "effective_elapsed_s": effective_elapsed,
+                "remaining_observe_s": max(0.0, observe_target - effective_elapsed),
+                "joined_midround": self.issue_joined_midround,
+                "ticks_recorded_in_window": len(history_ticks),
+                "opening_flow_summary": opening,
+            },
+            "ai_panel": panel,
+            "self_gambler_state": gambler["self_gambler_state"],
+            "entry_readiness_score": arbiter["entry_readiness_score"],
+            "decision_breakdown": arbiter["decision_breakdown"],
+            "scan_action": skip["scan_action"],
+            "recommended_ai_to_follow": self.ai_to_follow,
+            "risk_level": "LOW" if arbiter["entry_readiness_score"] >= 70 else "HIGH",
+            "behavioral_risk_score": house["house_round_threat_score"],
+            "psychology_findings": {
+                "ws_data_age_s": (
+                    max(0.0, time.time() - self.ws_last_stat_ts)
+                    if self.ws_last_stat_ts is not None else None
+                ),
+                "room_risk_scores": {str(r): per_room[r]["composite_risk_score"] for r in ROOM_ORDER},
+                "ws_behavior_flags": red_flags,
+            },
+            "room_switch_eligible": arbiter["decision"] == "PLAY",
+            "room_switch_data_valid": True,
+        }
+        with self._state_lock:
+            self._live_preview_report = report
+            self.pending_choices.update({
+                "house": ROOM_NAMES[house["preferred_safe_rooms"][0]]
+                         if house["preferred_safe_rooms"] else None,
+                "gambler": ROOM_NAMES[min(gambler["gambler_room_risk"],
+                                          key=gambler["gambler_room_risk"].get)],
+                "skip": ROOM_NAMES[skip["tracking_best_room_id"]]
+                        if skip.get("tracking_best_room_id") else None,
+                "arbiter": ROOM_NAMES[arbiter["override_room_id"]]
+                           if arbiter["override_room_id"] else None,
+            })
+        return report
+
+    def _run_arbiter_tick(self):
+        if not self.issue_id:
+            return
+        elapsed = max(0.0, time.time() - (self.issue_start_ts or time.time()))
+        report = self.audit_round({}, [], {}, elapsed)
+        live_cd = self.get_synced_countdown()[1]
+        issue = int(self.issue_id)
+        target = report.get("override_room_id")
+        self._live_preview_report = report
+
+        if report["decision"] == "SESSION_STOP":
+            self.auto_bet_paused = True
+            self.stop_flag = True
+            self.notify("Đạt giới hạn phiên; bot dừng để bảo vệ vốn.", logging.WARNING)
+            return
+        if report["round_phase"] in {"OPENING_OBSERVE_30S", "LOCKED_ANALYSIS_ONLY"}:
+            return
+        if report["decision"] != "PLAY" or target is None:
+            return
+        if live_cd is None or live_cd <= LOCK_BUFFER_COUNTDOWN_S:
+            return
+        if issue in self.bet_sent_for_issue or issue in self.bet_pending_for_issue:
+            return
+
+        switch_state = self.get_room_switch_state(issue)
+        if switch_state["status"] == "idle":
+            best = report["room_safety_ranking"][0]
+            recommendation = {
+                "from_room_id": int(target),
+                "from_risk_score": float(best["effective_risk"]),
+                "to_room_id": int(target),
+                "to_risk_score": float(best["effective_risk"]),
+                "mode": "ARBITER",
+                "stake_multiplier": report["stake_multiplier"],
+            }
+            self.request_room_switch(issue, recommendation)
+            return
+        if switch_state["status"] != "switched":
+            return
+        target = int(switch_state["room_id"])
+        report["room_switch"] = {"status": "switched", "to_room_id": target}
+        verified, verify_reason = self._verify_switched_room_before_bet(target, report)
+        if not verified:
+            report["decision"] = "SKIP"
+            report["override_room_id"] = None
+            report["stake_multiplier"] = 0.0
+            report["red_flags"] = list(dict.fromkeys(report["red_flags"] + [verify_reason]))
+            self.notify(f"Hủy cược phút chót: {verify_reason}", logging.WARNING)
+            return
+        amount = round(self.base_bet * min(.50, report["stake_multiplier"],
+                                            self.max_bet_multiplier), 4)
+        if amount <= 0:
+            return
+        self.predicted_room = target
+        self.prediction_locked = True
+        self._save_round_decision(report)
+        self.place_bet_async(issue, target, amount, algo_used="arbiter")
+
+    def _save_round_decision(self, report, killed_room_id=None, outcome=None):
+        try:
+            with sqlite3.connect(DATABASE_PATH) as conn:
+                issue = str(report.get("issue_id"))
+                existing = conn.execute(
+                    "SELECT id FROM round_decisions WHERE issue_id=? ORDER BY id DESC LIMIT 1",
+                    (issue,),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        """INSERT INTO round_decisions
+                           (issue_id,opening_json,ai_panel_json,entry_readiness,
+                            slippage_stage,killed_room_id,outcome,timestamp)
+                           VALUES (?,?,?,?,?,?,?,?)""",
+                        (issue, json.dumps(report.get("opening_observe", {})),
+                         json.dumps(report.get("ai_panel", {})),
+                         report.get("entry_readiness_score", 0.0),
+                         report.get("self_gambler_state", {}).get("slippage_stage", ""),
+                         killed_room_id, outcome or "pending", datetime.now(tz).isoformat()),
+                    )
+                elif killed_room_id is not None:
+                    conn.execute(
+                        """UPDATE round_decisions SET killed_room_id=?,outcome=?
+                           WHERE id=?""",
+                        (killed_room_id, outcome or "settled", existing[0]),
+                    )
+        except sqlite3.Error as exc:
+            logger.error(f"Unable to save round decision: {exc}")
+
 
 # =================================================================
 
@@ -3762,6 +4541,14 @@ class GameBotDashboard:
             font=("Consolas", 10, "bold"), padx=8,
         )
         self.lbl_elapsed.pack(side="left")
+        self.observe_canvas = tk.Canvas(
+            right_hdr, width=100, height=12, bg="#0b1220", highlightthickness=0
+        )
+        self.observe_canvas.pack(side="left", padx=4)
+        self.observe_canvas.create_rectangle(0, 2, 100, 10, fill="#1e293b", outline="")
+        self.observe_progress = self.observe_canvas.create_rectangle(
+            0, 2, 0, 10, fill=p["cyan"], outline=""
+        )
 
         # 2. Account KPI Strip + Controls
         kpi_bar = tk.Frame(self.root, bg=p["card"], highlightbackground=p["border"], highlightthickness=1)
@@ -3774,7 +4561,7 @@ class GameBotDashboard:
             ("starting", "Số dư gốc"),
             ("profit", "Lãi / Lỗ thực"),
             ("streak", "Chuỗi W / L"),
-            ("ai_skip_win_rate", "AI SKIP W / L"),
+            ("ai_skip_win_rate", "Arbiter W/L | Saved"),
             ("mult", "Giới hạn Mult"),
         ]
         kpi_grid = tk.Frame(kpi_bar, bg=p["card"])
@@ -3981,7 +4768,7 @@ class GameBotDashboard:
         self.lbl_audit_note.pack(fill="x")
 
         # Right Middle: 4 AI Trust Table
-        ai_card, ai_body = self._make_card(right_col, "KIỂM TOÁN 4 NHÁNH AI & RÒ RỈ ADV")
+        ai_card, ai_body = self._make_card(right_col, "HỘI ĐỒNG 4 AI TÂM LÝ & QUYẾT ĐỊNH")
         ai_card.pack(fill="x", pady=(0, 6))
 
         ai_cols = (
@@ -4003,7 +4790,7 @@ class GameBotDashboard:
             self.ai_tree.column(col_id, width=width, minwidth=45, anchor=anchor)
         self.ai_tree.tag_configure("trusted", background=p["green_bg"], foreground="#bbf7d0")
         self.ai_tree.tag_configure("untrusted", background=p["card_alt"], foreground=p["muted"])
-        for key in ("ai1", "ai2", "ai3", "adv"):
+        for key in ("house", "gambler", "skip", "arbiter"):
             self.ai_tree.insert("", "end", iid=f"ai_{key}", values=(key, "--", "0/0", "0/0", "--"), tags=("untrusted",))
         self.ai_tree.pack(fill="x")
 
@@ -4149,17 +4936,23 @@ class GameBotDashboard:
             self.countdown_canvas.coords(self.countdown_progress, 0, 4, 0, 14)
 
         elapsed = rnd["elapsed"]
-        if eff_cd is not None and eff_cd <= 10:
-            status_txt, status_fg = "PHÂN TÍCH LIVE | CƯỢC ĐÃ KHÓA", p["red"]
-        elif rnd["prediction_locked"]:
-            status_txt, status_fg = "PHÂN TÍCH LIVE | ĐÃ CHỐT VÁN", p["amber"]
-        elif (
-            ws["last_stat_age_s"] is not None
-            and ws["last_stat_age_s"] <= WS_STATS_STALE_AFTER_S
-        ):
-            status_txt, status_fg = "PHÂN TÍCH WS LIVE | CƯỢC MỞ", p["green"]
-        else:
-            status_txt, status_fg = "PHÂN TÍCH LIVE | ĐANG CHỜ TICK WS", p["amber"]
+        audit = snap.get("audit") or {}
+        phase = audit.get("round_phase", rnd.get("round_phase", "LOCKED_ANALYSIS_ONLY"))
+        opening = audit.get("opening_observe", {})
+        observed = float(opening.get("effective_elapsed_s", elapsed) or 0.0)
+        observe_target = float(opening.get("observe_target_s", self.bot.observe_seconds) or 0.0)
+        phase_labels = {
+            "OPENING_OBSERVE_30S": f"⏱ QUAN SÁT 30s ({observed:.1f}/{observe_target:.1f}s)",
+            "DECISION_WINDOW": "CỬA SỔ CHỌN LỆNH",
+            "FINAL_CUTOFF_WINDOW": "CHỐT CUỐI",
+            "LOCKED_ANALYSIS_ONLY": "ĐÃ KHÓA",
+        }
+        status_txt = phase_labels.get(phase, "ĐANG CHỜ WS")
+        status_fg = p["red"] if phase == "LOCKED_ANALYSIS_ONLY" else (
+            p["amber"] if phase == "FINAL_CUTOFF_WINDOW" else p["cyan"]
+        )
+        progress = min(1.0, observed / observe_target) if observe_target > 0 else 1.0
+        self.observe_canvas.coords(self.observe_progress, 0, 2, 100 * progress, 10)
         self.lbl_elapsed.configure(
             text=f"{status_txt} | Ván chạy {elapsed:.1f}s",
             fg=status_fg,
@@ -4174,19 +4967,10 @@ class GameBotDashboard:
         profit_fg = p["green"] if profit > 0 else p["red"] if profit < 0 else p["text"]
         self.kpi_labels["profit"].configure(text=f"{profit:+.4f}", fg=profit_fg)
         self.kpi_labels["streak"].configure(text=f"W{acc['win_streak']} / L{acc['lose_streak']}")
-        ai_skip_total = acc["ai_skip_auto_total"]
-        ai_skip_rate = acc["ai_skip_auto_win_rate"] * 100
-        ai_skip_rate_fg = (
-            p["green"] if ai_skip_total and ai_skip_rate >= 50
-            else p["red"] if ai_skip_total
-            else p["muted"]
-        )
+        ai_skip_total = acc["arbiter_wins"] + acc["arbiter_losses"]
+        ai_skip_rate_fg = p["green"] if ai_skip_total else p["muted"]
         self.kpi_labels["ai_skip_win_rate"].configure(
-            text=(
-                f"W{acc['ai_skip_auto_wins']} / L{acc['ai_skip_auto_losses']} "
-                f"| {ai_skip_rate:.1f}%"
-                if ai_skip_total else "Chưa có kết quả"
-            ),
+            text=f"W{acc['arbiter_wins']} / L{acc['arbiter_losses']} | Saved {acc['arbiter_saved']}",
             fg=ai_skip_rate_fg,
         )
         self.kpi_labels["mult"].configure(text=f"{min(acc['max_bet_multiplier'], 1.0):.2f}x (Cược {acc['base_bet']})")
@@ -4227,7 +5011,21 @@ class GameBotDashboard:
                 if row_tag == "normal":
                     row_tag = "killed"
             if rm["is_overdue"]:
-                tags_text.append("OVERDUE")
+                tags_text.append("OVERDUE*")
+            actual_tags = set(rm.get("tags", []))
+            for tag, label in (
+                ("EMPTY_OR_DUST_ROOM", "EMPTY"),
+                ("SELF_SOLO_TARGET", "SELF!"),
+                ("SELF_WHALE_RISK", "TARGET"),
+                ("BAIT_SWITCH", "BAIT"),
+                ("LATE_SNIPE", "SNIPE"),
+                ("POST_KILL", "POST_KILL"),
+                ("REPEAT_ROOM", "REPEAT"),
+            ):
+                if tag in actual_tags:
+                    tags_text.append(label)
+            if rm.get("is_target") and "GOOD" not in tags_text:
+                tags_text.append("GOOD")
 
             vals = (
                 rm["name"],
@@ -4242,8 +5040,8 @@ class GameBotDashboard:
                 f"{rm['whale_zscore']:+.2f}",
                 rate_str,
                 f"{rm['risk_score']:.1f}/95",
-                f"{rm['risk_score']:.1f}",
-                "40.0" if rm["players"] == 0 else "0.0",
+                f"{rm.get('house_risk_score', 0.0):.1f}",
+                f"{rm.get('projected_room_share', 0.0) * 100:.1f}%",
                 ", ".join(tags_text) or "-",
             )
             self.rooms_tree.item(f"room_{rid}", values=vals, tags=(row_tag,))
@@ -4393,7 +5191,26 @@ class GameBotDashboard:
                 fg="#fca5a5" if flags else p["green"],
             )
             self.lbl_thesis.configure(text=f"Luận điểm: {audit.get('behavioral_thesis', '--')}")
-            note = audit.get("model_trust_audit", {}).get("audit_note", "")
+            panel = audit.get("ai_panel", {})
+            self_state = audit.get("self_gambler_state", {})
+            bias = audit.get("house_bias_audit", {})
+            vectors = bias.get("vectors", {})
+            def rate(vector):
+                return float(vectors.get(vector, {}).get("posterior_rate", .125)) * 100.0
+            note = (
+                f"Thắng lớn/Tổng thua {self_state.get('largest_win', 0):.2f}/"
+                f"{self_state.get('total_losses_amount', 0):.2f} | "
+                f"Turnover {self_state.get('total_turnover', 0):.2f} | "
+                f"DD {self_state.get('drawdown_pct', 0):.1f}% | "
+                f"Phiên {self_state.get('session_elapsed_min', 0):.1f}m/"
+                f"{self_state.get('rounds_played', 0)} ván | "
+                f"{self_state.get('slippage_stage', '--')} | Cooldown "
+                f"{self_state.get('cooldown_rounds_remaining', 0)}\n"
+                f"Bayes TopBet/Crowd/Whale/Self {rate('top1_bet'):.1f}/"
+                f"{rate('fomo'):.1f}/{rate('whale'):.1f}/{rate('self_room'):.1f}% "
+                f"vs 12.5% | N={bias.get('sample_size', 0)} "
+                f"| {bias.get('regime_hypothesis', '--')}"
+            )
             self.lbl_audit_note.configure(text=note)
 
             pretty_json = json.dumps(audit, ensure_ascii=False, indent=2)
@@ -4466,7 +5283,8 @@ def resolve_runtime_config(argv: Optional[List[str]] = None) -> Optional[Dict[st
     parser.add_argument("--secret-key", dest="secret_key", default=None, help="Escape Master secret key")
     parser.add_argument("--bet-amount", dest="bet_amount", type=float, default=None, help="Base bet amount")
     parser.add_argument("--asset-type", dest="asset_type", default=None, help="Currency unit: BUILD, USDT, XWORLD")
-    parser.add_argument("--ai-to-follow", dest="ai_to_follow", default=None, help="AI branch: 1, 2, 3, or 5")
+    parser.add_argument("--ai-to-follow", dest="ai_to_follow", default=None,
+                        help="AI branch: arbiter, house, gambler, or skip")
     parser.add_argument("--stop-loss", dest="stop_loss", type=float, default=None, help="Stop-loss balance threshold")
     parser.add_argument(
         "--capital-preservation",
@@ -4479,11 +5297,18 @@ def resolve_runtime_config(argv: Optional[List[str]] = None) -> Optional[Dict[st
                         default=None, help="AI_SKIP cutoff countdown (default 13.5s)")
     parser.add_argument("--skip-extreme", action="store_true",
                         help="Allow HARD_SKIP when best room remains extreme-risk")
+    parser.add_argument("--observe-seconds", dest="observe_seconds", type=float, default=30.0,
+                        help="Opening observation duration (minimum 30s)")
+    parser.add_argument("--max-rounds", dest="max_rounds", type=int, default=0)
+    parser.add_argument("--max-session-minutes", dest="max_session_minutes", type=float, default=0.0)
+    parser.add_argument("--take-profit", dest="take_profit", type=float, default=0.0)
+    parser.add_argument("--allow-cutoff-fallback", action="store_true")
+    parser.add_argument("--max-mult", dest="max_bet_multiplier", type=float, default=0.50)
     parser.add_argument("--cli", action="store_true", help="Run in terminal-only mode without visual GUI")
     args = parser.parse_args(argv)
 
     asset_options = {"1": "BUILD", "2": "USDT", "3": "XWORLD"}
-    ai_options = {"1": "ai1 lạnh", "2": "ai2 nóng", "3": "ai3 ổn định", "5": "adv"}
+    ai_options = {"arbiter", "house", "gambler", "skip"}
 
     # 1. User ID: CLI -> cấu hình trong file -> biến môi trường -> nhập tay
     raw_uid = args.user_id if args.user_id is not None else USER_ID
@@ -4540,13 +5365,16 @@ def resolve_runtime_config(argv: Optional[List[str]] = None) -> Optional[Dict[st
     # 4. AI branch: CLI -> cấu hình trong file -> chọn tay
     raw_ai = args.ai_to_follow if args.ai_to_follow is not None else AI_TO_FOLLOW
     if raw_ai is not None and str(raw_ai).strip() != "":
-        ai_choice = str(raw_ai).strip()
+        ai_choice = str(raw_ai).strip().lower()
+        if ai_choice in {"1", "2", "3", "5", "ai1", "ai2", "ai3", "adv"}:
+            print("AI cũ không được hỗ trợ. Dùng arbiter, house, gambler hoặc skip.")
+            return None
         if ai_choice not in ai_options:
-            print("Lựa chọn AI không hợp lệ (chọn 1, 2, 3 hoặc 5).")
+            print("Lựa chọn AI không hợp lệ (chọn arbiter, house, gambler hoặc skip).")
             return None
     else:
-        print("Chọn AI: 1) ai1 lạnh  2) ai2 nóng  3) ai3 ổn định  5) adv")
-        ai_choice = input("Lựa chọn [5]: ").strip() or "5"
+        print("Chọn AI: arbiter | house | gambler | skip")
+        ai_choice = input("Lựa chọn [arbiter]: ").strip().lower() or "arbiter"
         if ai_choice not in ai_options:
             print("Lựa chọn AI không hợp lệ.")
             return None
@@ -4575,9 +5403,13 @@ def resolve_runtime_config(argv: Optional[List[str]] = None) -> Optional[Dict[st
         capital_preservation = -abs(capital_preservation)
     else:
         capital_preservation = 0.0
-    if args.skip_cutoff is not None:
-        global AI_SKIP_FALLBACK_COUNTDOWN_S
-        AI_SKIP_FALLBACK_COUNTDOWN_S = max(10.8, min(18.0, float(args.skip_cutoff)))
+    skip_cutoff = max(10.8, min(18.0, float(
+        args.skip_cutoff if args.skip_cutoff is not None else AI_SKIP_FALLBACK_COUNTDOWN_S
+    )))
+    observe_seconds = max(30.0, min(45.0, float(args.observe_seconds)))
+    if args.max_rounds < 0 or args.max_session_minutes < 0:
+        print("max-rounds và max-session-minutes không được âm.")
+        return None
     return {
         "user_id": user_id,
         "secret_key": secret_key,
@@ -4586,7 +5418,13 @@ def resolve_runtime_config(argv: Optional[List[str]] = None) -> Optional[Dict[st
         "ai_to_follow": ai_choice,
         "stop_loss": stop_loss,
         "capital_preservation_threshold": capital_preservation,
-        "skip_cutoff": AI_SKIP_FALLBACK_COUNTDOWN_S,
+        "skip_cutoff": skip_cutoff,
+        "observe_seconds": observe_seconds,
+        "max_rounds": int(args.max_rounds),
+        "max_session_minutes": float(args.max_session_minutes),
+        "take_profit": max(0.0, float(args.take_profit)),
+        "allow_cutoff_fallback": bool(args.allow_cutoff_fallback),
+        "max_bet_multiplier": min(1.0, max(0.0, float(args.max_bet_multiplier))),
         "skip_extreme": bool(args.skip_extreme),
         "gui": not args.cli,
     }
@@ -4600,7 +5438,8 @@ def main():
     print(
         f"Khởi chạy GameBot | User ID: {config['user_id']} | "
         f"Cược cơ sở: {config['bet_amount']} {config['asset_type']} | "
-        f"AI theo dõi: {config['ai_to_follow']} | Max multiplier: 1.0x"
+        f"AI theo dõi: {config['ai_to_follow']} | "
+        f"Max multiplier: {config['max_bet_multiplier']:.2f}x"
     )
     game_bot = GameBot(
         config["user_id"],
@@ -4611,6 +5450,13 @@ def main():
         stop_loss=config["stop_loss"],
         capital_preservation_threshold=config["capital_preservation_threshold"],
         allow_skip_extreme=config["skip_extreme"],
+        observe_seconds=config["observe_seconds"],
+        skip_cutoff=config["skip_cutoff"],
+        max_rounds=config["max_rounds"],
+        max_session_minutes=config["max_session_minutes"],
+        take_profit=config["take_profit"],
+        allow_cutoff_fallback=config["allow_cutoff_fallback"],
+        max_bet_multiplier=config["max_bet_multiplier"],
     )
     if config.get("gui", True):
         try:
